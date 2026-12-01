@@ -63,6 +63,9 @@ DEFAULTS = {
     "status_bind": "127.0.0.1",   # read-only status page; publish to the phone with `tailscale serve`
     "status_port": 8765,
     "forecast": True,             # hourly Open-Meteo cloud forecast (sends latitude/longitude rounded to 2 decimals)
+    "hot_from_c": 26,             # afternoon above this: expect air conditioning on top of the normal house load
+    "hot_w_per_c": 400,           # extra afternoon load per degree above hot_from_c
+    "hot_max_w": 3000,            # cap for that extra load
     "pv_kw_per_sun": 11.0,        # starting guess: PV kW per 1000 W/m2 of sunshine; learned from readings
 }
 
@@ -385,14 +388,30 @@ PV_K = {"k": None}  # learned PV kW per 1000 W/m2
 
 def fetch_forecast() -> None:
     lat, lon = round(CFG["latitude"], 2), round(CFG["longitude"], 2)
-    url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s&hourly=shortwave_radiation"
+    url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s&hourly=shortwave_radiation,temperature_2m"
            "&forecast_days=2&timeformat=unixtime&timezone=auto" % (lat, lon))
     req = urllib.request.Request(url, headers={"User-Agent": "solar-battery-controller"})
     with urllib.request.urlopen(req, timeout=20) as r:
         data = json.loads(r.read().decode())
     hourly = data["hourly"]
     FORECAST.update(t=[x - 1800 for x in hourly["time"]], ghi=[float(v or 0) for v in hourly["shortwave_radiation"]],
-                    fetched=time.time())
+                    temp_t=list(hourly["time"]), temp=[v for v in hourly["temperature_2m"]], fetched=time.time())
+
+
+def afternoon_temp(day: dt.date) -> float | None:
+    """Hottest forecast temperature between 2pm and 5pm, or None without a forecast."""
+    if not FORECAST.get("temp") or time.time() - FORECAST.get("fetched", 0) > 4 * 3600:
+        return None
+    t2, t5 = today_ts(14, day=day), today_ts(17, day=day)
+    temps = [v for t, v in zip(FORECAST["temp_t"], FORECAST["temp"]) if t2 <= t <= t5 and v is not None]
+    return max(temps) if temps else None
+
+
+def afternoon_load_w(base_w: float, day: dt.date) -> float:
+    """House load to expect 2-5pm: normal load plus air conditioning on a hot afternoon."""
+    temp = afternoon_temp(day)
+    extra = 0.0 if temp is None else min(max(temp - CFG["hot_from_c"], 0) * CFG["hot_w_per_c"], CFG["hot_max_w"])
+    return base_w * 1.2 + extra
 
 
 def forecast_ok(t: float) -> bool:
@@ -486,7 +505,7 @@ def midday_plan(d: dict, pv_avg: float, load_avg: float, start: bool, mode_now: 
     h_after = max((t5 - max(now, t2)) / 3600, 0)
     solar_before = solar_kwh(model, now, t2)
     solar_after = solar_kwh(model, max(now, t2), t5)
-    spare_kwh = max(solar_before - load_avg / 1000 * h_before, 0) + max(solar_after - base_w * 1.2 / 1000 * h_after, 0)
+    spare_kwh = max(solar_before - load_avg / 1000 * h_before, 0) + max(solar_after - afternoon_load_w(base_w, day) / 1000 * h_after, 0)
     need = need_kwh(d["soc"])
     grid_kwh = max(need - CFG["solar_trust"] * spare_kwh, 0)
     hours_to_2 = max(h_before, 0.25)
@@ -529,7 +548,7 @@ def car_advice(d: dict, pv_avg: float, load_recent: float, base_w: float, now: d
     car_w_now = car_w_now if car_w_now >= MIN_AMPS * VOLTS * 0.8 else 0.0
     if t < t2:
         h_after = max((t5 - t2) / 3600, 0)
-        spare_after = max(solar_kwh(model, t2, t5) - base_w * 1.2 / 1000 * h_after, 0)
+        spare_after = max(solar_kwh(model, t2, t5) - afternoon_load_w(base_w, day) / 1000 * h_after, 0)
         h_before = max((t2 - t) / 3600, 0.25)
         battery_w = min(max(need - trust * spare_after, 0) * 1000 / h_before, 10000)
         if d["soc"] >= 99:
@@ -546,7 +565,7 @@ def car_advice(d: dict, pv_avg: float, load_recent: float, base_w: float, now: d
     elif t < car_end:
         h = max((car_end - t) / 3600, 0.1)
         h5 = max((t5 - t) / 3600, 0.1)
-        surplus = trust * max(solar_kwh(model, t, t5) - base_w * 1.2 / 1000 * h5, 0) - need
+        surplus = trust * max(solar_kwh(model, t, t5) - afternoon_load_w(base_w, day) / 1000 * h5, 0) - need
         car_w = min(surplus * 1000 / h, max(pv_avg - base_w, 0)) if surplus > 0 else 0.0
         if d["soc"] >= 99:
             car_w = max(pv_avg - base_w, 0)
@@ -895,6 +914,12 @@ def main() -> None:
         print("mode:", MODE_NAME.get(d["mode"]), "slots ok:", all(d["sched"].get(x) == SLOTS for x in DAYS))
         rise, sset = sun_times(dt.date.today())
         print("sunrise", dt.datetime.fromtimestamp(rise).strftime("%H:%M"), "sunset", dt.datetime.fromtimestamp(sset).strftime("%H:%M"))
+        if CFG.get("forecast"):
+            try:
+                fetch_forecast()
+                print("afternoon high", afternoon_temp(dt.date.today()), "C, 2-5pm load", round(afternoon_load_w(800, dt.date.today())), "W")
+            except Exception as err:  # noqa: BLE001
+                print("forecast unavailable:", err)
         p = midday_plan(d, d["pv"], d["load"], True, d["mode"])
         print("midday plan if run now:", {k: round(v, 1) if isinstance(v, float) else v for k, v in p.items()})
         return
@@ -925,6 +950,9 @@ def main() -> None:
                                        "fit_evening": 0.0, "fit_other": 0.0, "partial": True}
                     state.pop("last_meter", None)
                 decide_on_start(d, now)
+            if PV_K["k"] is None and len(state.get("pv_k_samples", [])) >= 60:
+                ks = state["pv_k_samples"]
+                PV_K["k"] = min(max(sorted(ks)[len(ks) // 2], 3.0), 18.0)
             if CFG.get("forecast") and time.time() - FORECAST.get("tried", 0) > 3600:
                 FORECAST["tried"] = time.time()
                 try:
@@ -933,12 +961,11 @@ def main() -> None:
                     if first_fc or now.hour == 9:
                         m0 = {"fc": True, "t0": time.time(), "ratio": 1.0}
                         log(f"forecast: today 10am-2pm {solar_kwh(m0, today_ts(10), today_ts(14)):.0f} kWh, "
-                            f"2-5pm {solar_kwh(m0, today_ts(14), today_ts(17)):.0f} kWh of solar (factor {pv_k():.1f})")
+                            f"2-5pm {solar_kwh(m0, today_ts(14), today_ts(17)):.0f} kWh of solar (factor {pv_k():.1f}); "
+                            f"afternoon high {afternoon_temp(now.date()) or 0:.0f}C, expecting "
+                            f"{afternoon_load_w(800, now.date()) - 960:.0f} W extra load 2-5pm")
                 except Exception as err:  # noqa: BLE001 - fall back to the sine model
                     log(f"forecast unavailable: {type(err).__name__}: {err}")
-            if PV_K["k"] is None and len(state.get("pv_k_samples", [])) >= 60:
-                ks = state["pv_k_samples"]
-                PV_K["k"] = min(max(sorted(ks)[len(ks) // 2], 3.0), 18.0)
             learn_pv_k(state, d)
             account(state, d, now)
             step(d, state, hist, now)
