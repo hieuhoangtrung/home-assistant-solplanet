@@ -49,7 +49,9 @@ DEFAULTS = {
     "guard_trip_w": 12000,        # cut charge power above this
     "pin_ceiling_w": 7000,
     "batt_max_charge_w": 10000,   # most the battery takes; Pin can follow solar up to this
-    "export_trigger_w": 300,      # while grid-charging, raise Pin when export exceeds this
+    "export_trigger_w": 300,
+    "defer_margin_h": 0.5,        # buy grid only when the gap would no longer fit before 2pm with this much spare time
+    "surplus_alert_w": 2000,      # battery full and exporting more than this before 5pm -> suggest using it      # while grid-charging, raise Pin when export exceeds this
     "failsafe_pin_w": 4800,       # charge power the inverter uses 10-14 if nobody is steering
     "failsafe_pout_w": 6000,      # discharge power the inverter uses 17-21 if nobody is steering
     "latitude": -33.87,           # Sydney (from the Mac time zone); only used for sunrise/sunset
@@ -60,6 +62,8 @@ DEFAULTS = {
     "healthcheck_every_s": 300,
     "status_bind": "127.0.0.1",   # read-only status page; publish to the phone with `tailscale serve`
     "status_port": 8765,
+    "forecast": True,             # hourly Open-Meteo cloud forecast (sends latitude/longitude rounded to 2 decimals)
+    "pv_kw_per_sun": 11.0,        # starting guess: PV kW per 1000 W/m2 of sunshine; learned from readings
 }
 
 CHARGE = 2
@@ -373,9 +377,68 @@ def today_ts(hh: int, mm: int = 0, day: dt.date | None = None) -> float:
     return dt.datetime.combine(day or dt.date.today(), dt.time(hh, mm)).timestamp()
 
 
+# Hourly sunshine forecast: {"t": [epoch...], "ghi": [W/m2...], "fetched": epoch}. Each value is the mean of the
+# hour ending at t (Open-Meteo convention), so it is placed at t - 30 min.
+FORECAST: dict = {}
+PV_K = {"k": None}  # learned PV kW per 1000 W/m2
+
+
+def fetch_forecast() -> None:
+    lat, lon = round(CFG["latitude"], 2), round(CFG["longitude"], 2)
+    url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s&hourly=shortwave_radiation"
+           "&forecast_days=2&timeformat=unixtime&timezone=auto" % (lat, lon))
+    req = urllib.request.Request(url, headers={"User-Agent": "solar-battery-controller"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = json.loads(r.read().decode())
+    hourly = data["hourly"]
+    FORECAST.update(t=[x - 1800 for x in hourly["time"]], ghi=[float(v or 0) for v in hourly["shortwave_radiation"]],
+                    fetched=time.time())
+
+
+def forecast_ok(t: float) -> bool:
+    return bool(FORECAST) and time.time() - FORECAST["fetched"] < 4 * 3600 and FORECAST["t"][0] <= t <= FORECAST["t"][-1]
+
+
+def ghi_at(t: float) -> float:
+    ts, gs = FORECAST["t"], FORECAST["ghi"]
+    for i in range(1, len(ts)):
+        if ts[i] >= t:
+            f = (t - ts[i - 1]) / (ts[i] - ts[i - 1])
+            return gs[i - 1] + f * (gs[i] - gs[i - 1])
+    return 0.0
+
+
+def pv_k() -> float:
+    return PV_K["k"] or CFG["pv_kw_per_sun"]
+
+
+def learn_pv_k(state: dict, d: dict) -> None:
+    """Median ratio of real PV to forecast sunshine around midday (skipped when the battery is full and PV may be capped)."""
+    t = time.time()
+    if not forecast_ok(t) or d["soc"] >= 98:
+        return
+    g = ghi_at(t)
+    if g < 400 or d["pv"] < 500:
+        return
+    ks = state.setdefault("pv_k_samples", [])
+    ks.append(round(d["pv"] / g, 2))
+    del ks[:-600]
+    if len(ks) >= 60:
+        PV_K["k"] = min(max(sorted(ks)[len(ks) // 2], 3.0), 18.0)
+
+
 def solar_model(pv_avg: float, t: float | None = None) -> dict:
-    """Clear-sky sine shape from sunrise to sunset, scaled to the last 20 minutes of real output."""
+    """Expected solar from now on.
+
+    With the forecast: forecast sunshine x learned PV factor, nudged toward what the panels make right now; the nudge
+    fades over about 1.5 hours because clouds come and go. Without it: clear-sky sine shape scaled to the last
+    20 minutes of real output.
+    """
     t = time.time() if t is None else t
+    if CFG.get("forecast") and forecast_ok(t):
+        fc_now = pv_k() * ghi_at(t)
+        ratio = min(max(pv_avg / fc_now, 0.5), 1.5) if fc_now > 300 else 1.0
+        return {"fc": True, "t0": t, "ratio": ratio, "sset": sun_times(dt.date.fromtimestamp(t))[1]}
     rise, sset = sun_times(dt.date.fromtimestamp(t))
     rise, sset = rise + 900, sset - 900
     span = sset - rise
@@ -386,6 +449,17 @@ def solar_model(pv_avg: float, t: float | None = None) -> dict:
 
 def solar_kwh(model: dict, t1: float, t2: float) -> float:
     """Expected solar energy between two timestamps."""
+    if model.get("fc"):
+        total, step_s = 0.0, 300
+        t = t1
+        while t < t2:
+            dt_s = min(step_s, t2 - t)
+            mid = t + dt_s / 2
+            nudge = 1 + (model["ratio"] - 1) * math.exp(-max(mid - model["t0"], 0) / 5400)
+            kw = min(pv_k() * ghi_at(mid) / 1000 * nudge, CFG["clear_sky_peak_kw"] * 1.1)
+            total += kw * dt_s / 3600
+            t += dt_s
+        return total
     rise, sset, span = model["rise"], model["sset"], model["span"]
     t1, t2 = min(max(t1, rise), sset), min(max(t2, rise), sset)
     if t2 <= t1:
@@ -420,9 +494,17 @@ def midday_plan(d: dict, pv_avg: float, load_avg: float, start: bool, mode_now: 
     ceiling = min(max(CFG["pin_ceiling_w"], spare_w + 300), CFG["batt_max_charge_w"])
     pin = min(ceiling, max(spare_w + grid_kwh * 1000 / hours_to_2, 500), CFG["grid_limit_w"] - d["load"] + d["pv"])
     pin = int(max(pin, 0) // 100 * 100)
-    use_grid = grid_kwh >= 2 or (grid_kwh >= 1 and start) or (grid_kwh >= 0.5 and not start and mode_now == CUSTOM)
+    # Buy as late as possible: morning cloud makes the solar estimate low, and it is much better by early afternoon.
+    # Grid can add at most (battery max - spare solar) per hour, so only buy what would no longer fit later.
+    rate_w = max(min(CFG["batt_max_charge_w"] - spare_w, CFG["grid_limit_w"] - d["load"]), 1000)
+    later_kwh = max(h_before - 0.25 - CFG["defer_margin_h"], 0) * rate_w / 1000
+    buy_now_kwh = max(grid_kwh - later_kwh, 0)
+    if buy_now_kwh > 0:  # buy at the full rate until the next check
+        pin = int(min(spare_w + rate_w, CFG["batt_max_charge_w"], CFG["grid_limit_w"] - d["load"] + d["pv"]) // 100 * 100)
+    use_grid = grid_kwh >= 0.5 and (buy_now_kwh >= 1 or (buy_now_kwh > 0 and h_before < 0.75))
     return {"solar_kwh": solar_before + solar_after, "spare_kwh": spare_kwh, "need_kwh": need, "grid_kwh": grid_kwh,
-            "pin": pin, "grid_rate_w": grid_kwh * 1000 / hours_to_2, "use_grid": use_grid, "pin_squeezed": pin < grid_kwh * 1000 / hours_to_2 - 300}
+            "deferred": grid_kwh >= 0.5 and not use_grid, "latest_kwh": later_kwh,
+            "pin": pin, "grid_rate_w": rate_w, "use_grid": use_grid, "pin_squeezed": pin < grid_kwh * 1000 / hours_to_2 - 300}
 
 
 VOLTS = 240
@@ -595,7 +677,8 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
         p = midday_plan(d, pv_avg, load_avg, start, d["mode"], base_w)
         summary = (f"Battery {d['soc']:.0f}%, needs {p['need_kwh']:.0f} kWh to be full. "
                    f"Spare solar expected by 5pm: about {p['spare_kwh']:.0f} kWh.")
-        log(f"midday plan: {summary} grid {p['grid_kwh']:.1f} kWh, pin {p['pin']} W, use_grid {p['use_grid']}")
+        log(f"midday plan: {summary} grid {p['grid_kwh']:.1f} kWh (fits later: {p['latest_kwh']:.1f}), "
+            f"pin {p['pin']} W, use_grid {p['use_grid']}")
         state["plan_kwh"] = round(p["grid_kwh"] if p["use_grid"] else 0, 1)
         state["grid_rate_w"] = round(p["grid_rate_w"]) if p["use_grid"] else 0
         if p["use_grid"]:
@@ -609,8 +692,14 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
         else:
             was = d["mode"]
             set_mode(d, SELF_CONSUMPTION, "solar only")
-            if was != SELF_CONSUMPTION or start:
-                notify(f"Charge plan at {now:%-I:%M%p}: {summary} Solar only, no grid charging.")
+            if p["deferred"]:
+                text = (f"Solar only for now. It may still need about {p['grid_kwh']:.0f} kWh from the grid; "
+                        "I will buy it later only if the sun does not cover it.")
+            else:
+                text = "Solar only, no grid charging."
+            if was != SELF_CONSUMPTION or start or done.get("midday_text") != p["deferred"]:
+                notify(f"Charge plan at {now:%-I:%M%p}: {summary} {text}")
+            done["midday_text"] = p["deferred"]
 
     # Between plan runs while grid-charging: make Pin follow solar so a sunny spell charges the battery
     # instead of exporting at 3c, and ease off when clouds make the grid supply more than planned.
@@ -656,6 +745,19 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
     if m >= 21 * 60 + 5 and not done.get("summary"):
         done["summary"] = True
         daily_summary(state, d)
+
+    # Battery full and solar going to the grid at 3c before the 5pm export: suggest using it.
+    surplus = state.setdefault("surplus_streak", 0)
+    if 9 * 60 <= m < 16 * 60 + 45 and d["soc"] >= 97 and -d["grid"] > CFG["surplus_alert_w"]:
+        state["surplus_streak"] = surplus + 1
+        if state["surplus_streak"] >= 3 and time.time() - state.get("surplus_alert_t", 0) > 3600:
+            state["surplus_alert_t"] = time.time()
+            amps = int(min(max(-d["grid"] / VOLTS, MIN_AMPS), MAX_AMPS))
+            notify(f"Battery full ({d['soc']:.0f}%) and {-d['grid'] / 1000:.1f} kW of solar is going to the grid at 3c. "
+                   f"Use it now: charge the Tesla at about {amps} A, or run the dishwasher, washing machine, dryer or "
+                   "air conditioning. It costs nothing while the grid figure stays negative.")
+    else:
+        state["surplus_streak"] = 0
 
     try:
         tesla_step(d, state, now, pv_avg, load_avg, load_recent, base_w)
@@ -823,6 +925,21 @@ def main() -> None:
                                        "fit_evening": 0.0, "fit_other": 0.0, "partial": True}
                     state.pop("last_meter", None)
                 decide_on_start(d, now)
+            if CFG.get("forecast") and time.time() - FORECAST.get("tried", 0) > 3600:
+                FORECAST["tried"] = time.time()
+                try:
+                    first_fc = "fetched" not in FORECAST
+                    fetch_forecast()
+                    if first_fc or now.hour == 9:
+                        m0 = {"fc": True, "t0": time.time(), "ratio": 1.0}
+                        log(f"forecast: today 10am-2pm {solar_kwh(m0, today_ts(10), today_ts(14)):.0f} kWh, "
+                            f"2-5pm {solar_kwh(m0, today_ts(14), today_ts(17)):.0f} kWh of solar (factor {pv_k():.1f})")
+                except Exception as err:  # noqa: BLE001 - fall back to the sine model
+                    log(f"forecast unavailable: {type(err).__name__}: {err}")
+            if PV_K["k"] is None and len(state.get("pv_k_samples", [])) >= 60:
+                ks = state["pv_k_samples"]
+                PV_K["k"] = min(max(sorted(ks)[len(ks) // 2], 3.0), 18.0)
+            learn_pv_k(state, d)
             account(state, d, now)
             step(d, state, hist, now)
             state["last_ok"] = now.isoformat(timespec="seconds")

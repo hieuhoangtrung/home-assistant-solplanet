@@ -4,18 +4,24 @@ Runs the AGL Battery Rewards plan on a Mac by talking to the Solplanet dongle di
 
 | Time | Action |
 |---|---|
-| 09:58, then every 15 min to 13:58 | Solar first; a charging car's load is counted until 2pm. Buys from the grid only the gap that spare solar will not fill by 5pm (Custom mode with Pin), otherwise Self-consumption. While grid-charging, Pin is checked every 2 min: raised when solar would export, lowered when clouds make the grid supply well above the plan. |
+| 09:58, then every 15 min to 13:58 | Solar first; a charging car's load is counted until 2pm. Works out the gap that spare solar will not fill by 5pm, but buys it as late as possible: only the part that would no longer fit before 2pm (with 30 min to spare) is bought now, at the full charge rate (Custom mode with Pin); otherwise Self-consumption. While grid-charging, Pin is checked every 2 min: raised when solar would export, lowered when clouds make the grid supply well above the plan. |
 | 14:00 | Custom mode with safe default powers. Outside a slot Custom behaves like Self-consumption, so solar keeps charging. |
 | 16:30 | Export outlook notification. |
 | 16:57, then every 30 min to 20:45 | Sets Pout so the battery reaches the 9pm target (default 25%). |
 | 21:00 | Custom mode, Pin 4.8 kW, Pout 6 kW, schedule 10-14 charge / 17-21 discharge. |
 | 21:05 | Daily summary: kWh and dollars per tariff period, including the supply charge. |
+| 9am-4:45pm | Battery 97%+ and more than 2 kW going to the grid for 3 min: suggests charging the Tesla (with the current) or running appliances, at most hourly. |
 | Always | Main switch guard: cuts charge power when grid draw stays above 12 kW. |
 | Tesla advice | Thu-Sun 9:50 charge window with the largest safe current; live check every 5 min from 10am to 4pm (5pm weekends) comparing the car's draw (house load minus normal house load) with the largest current that still lets the home battery be full by 5pm, saying when to lower, stop, start or raise (only on a change, at most one reminder per 30 min); 13:50 after-2pm current or stop; stop before 4pm/5pm; overnight load warning; Mon-Wed 17:15 evening advice. Advice only; the car is not controlled. |
 
 **Fail-safe.** Whenever the controller is not steering, the inverter stays in Custom mode with its own schedule.
 If the Mac sleeps or the controller stops, the inverter still charges 10am-2pm and exports 5-9pm at 6 kW
 (until its SOC minimum).
+
+**Solar estimate.** Hourly sunshine forecast from Open-Meteo (free, no account; the request carries the
+`latitude`/`longitude` from the config rounded to 2 decimals) times a PV factor learned from the panels' real output,
+nudged toward the current output for the next 1.5 hours. If the forecast is unavailable it falls back to a clear-sky
+curve scaled to the last 20 minutes. Set `{"forecast": false}` in `config.json` to turn it off.
 
 ## Files
 
