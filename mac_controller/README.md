@@ -1,0 +1,57 @@
+# Mac battery controller
+
+Runs the AGL Battery Rewards plan on a Mac by talking to the Solplanet dongle directly, without Home Assistant.
+
+| Time | Action |
+|---|---|
+| 09:58, then every 15 min to 13:58 | Solar first; a charging car's load is counted until 2pm. Buys from the grid only the gap that spare solar will not fill by 5pm (Custom mode with Pin), otherwise Self-consumption. While grid-charging, Pin is checked every 2 min: raised when solar would export, lowered when clouds make the grid supply well above the plan. |
+| 14:00 | Custom mode with safe default powers. Outside a slot Custom behaves like Self-consumption, so solar keeps charging. |
+| 16:30 | Export outlook notification. |
+| 16:57, then every 30 min to 20:45 | Sets Pout so the battery reaches the 9pm target (default 25%). |
+| 21:00 | Custom mode, Pin 4.8 kW, Pout 6 kW, schedule 10-14 charge / 17-21 discharge. |
+| 21:05 | Daily summary: kWh and dollars per tariff period, including the supply charge. |
+| Always | Main switch guard: cuts charge power when grid draw stays above 12 kW. |
+| Tesla advice | Thu-Sun 9:50 charge window with the largest safe current; live check every 5 min from 10am to 4pm (5pm weekends) comparing the car's draw (house load minus normal house load) with the largest current that still lets the home battery be full by 5pm, saying when to lower, stop, start or raise (only on a change, at most one reminder per 30 min); 13:50 after-2pm current or stop; stop before 4pm/5pm; overnight load warning; Mon-Wed 17:15 evening advice. Advice only; the car is not controlled. |
+
+**Fail-safe.** Whenever the controller is not steering, the inverter stays in Custom mode with its own schedule.
+If the Mac sleeps or the controller stops, the inverter still charges 10am-2pm and exports 5-9pm at 6 kW
+(until its SOC minimum).
+
+## Files
+
+- `solplanet_ctl.py` - the controller (Python standard library only).
+- `config.json` (local, git-ignored) - must set `dongle` (IP) and `battery_sn`; also overrides for the defaults at the top of the script, for example
+  `{"target_9pm": 30}`, `{"ntfy_topic": "..."}` for phone notifications through ntfy.sh, or
+  `{"healthcheck_url": "https://hc-ping.com/..."}` for an alert when the controller stops checking in.
+- `~/Library/Application Support/solplanet-ctl/` - `controller.log`, `state.json`, launchd output.
+- `~/Library/LaunchAgents/com.solplanet.controller.plist` - starts the controller at login, restarts it if it exits,
+  and keeps the Mac awake on mains power (`caffeinate -s -i`).
+
+## Commands
+
+```sh
+python3 mac_controller/solplanet_ctl.py --status        # one reading + what the midday plan would do; writes nothing
+python3 mac_controller/solplanet_ctl.py --dry-run       # run the loop, log decisions, write nothing
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.solplanet.controller.plist   # start the service
+launchctl bootout   gui/$(id -u)/com.solplanet.controller                                 # stop the service
+tail -f ~/Library/Application\ Support/solplanet-ctl/controller.log
+```
+
+## Requirements
+
+- macOS Local Network permission for `python3` (System Settings > Privacy & Security > Local Network);
+  without it the service logs `No route to host`.
+- The Mac stays on, on mains power, with the lid open (a closed lid without an external display still sleeps).
+- Only one controller runs at a time (file lock).
+
+## Status page
+
+Read-only page at `http://127.0.0.1:8765/` (battery, power now, plan, Tesla advice, charts for today, money, recent actions).
+It listens on this Mac only and has no controls. To open it on a phone anywhere, install Tailscale on the Mac and the
+phone (same account), then publish it to your own devices only:
+
+```sh
+/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8765
+```
+
+Today's one-minute samples are kept in `~/Library/Application Support/solplanet-ctl/samples-YYYY-MM-DD.json` (7 days).

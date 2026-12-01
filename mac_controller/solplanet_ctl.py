@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+"""Battery controller that runs on a Mac and talks to the Solplanet dongle directly (no Home Assistant).
+
+Daily plan (AGL Battery Rewards):
+  10:00-14:00  charge slot. Solar first; buy from the grid only the gap that spare solar will not fill by 5pm.
+  14:00        back to Custom mode (outside a slot it behaves like self-consumption, so solar still fills the battery).
+  17:00-21:00  discharge slot. Export power is set so the battery lands on the 9pm target.
+  21:00        back to Custom mode with safe default powers.
+
+Fail-safe: whenever this program is not actively steering, the inverter is left in Custom mode with the
+10-14 charge / 17-21 discharge schedule and default powers, so it still charges and exports if this Mac
+sleeps or the program stops.
+
+Usage:
+  solplanet_ctl.py            run forever (launchd)
+  solplanet_ctl.py --dry-run  run forever, log decisions, write nothing
+  solplanet_ctl.py --status   print one reading and the decision for now, write nothing
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import math
+import os
+import ssl
+import subprocess
+import sys
+import time
+import urllib.request
+from collections import deque
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONFIG_PATH = HERE / "config.json"
+DATA_DIR = Path.home() / "Library" / "Application Support" / "solplanet-ctl"
+STATE_PATH = DATA_DIR / "state.json"
+LOG_PATH = DATA_DIR / "controller.log"
+
+DEFAULTS = {
+    "dongle": "",                 # dongle IP on the home network; set in config.json
+    "battery_sn": "",             # battery serial (Solplanet app); set in config.json
+    "battery_kwh": 50.0,
+    "target_9pm": 25,             # % left at 9pm
+    "clear_sky_peak_kw": 9.5,     # ceiling for the solar estimate
+    "solar_trust": 0.8,           # count only this share of expected spare solar
+    "future_load_cap_w": 3000,    # do not assume a big load (car) runs until 5pm
+    "grid_limit_w": 11500,        # planning limit for total grid draw (63 A main switch)
+    "guard_trip_w": 12000,        # cut charge power above this
+    "pin_ceiling_w": 7000,
+    "batt_max_charge_w": 10000,   # most the battery takes; Pin can follow solar up to this
+    "export_trigger_w": 300,      # while grid-charging, raise Pin when export exceeds this
+    "failsafe_pin_w": 4800,       # charge power the inverter uses 10-14 if nobody is steering
+    "failsafe_pout_w": 6000,      # discharge power the inverter uses 17-21 if nobody is steering
+    "latitude": -33.87,           # Sydney (from the Mac time zone); only used for sunrise/sunset
+    "longitude": 151.21,
+    "rates": {"peak": 41.91, "shoulder": 11.11, "offpeak": 32.12, "fit_evening": 28.0, "fit_other": 3.0, "supply": 166.617},
+    "ntfy_topic": "",             # optional phone push via ntfy.sh; empty = Mac notifications only
+    "healthcheck_url": "",        # optional dead-man ping (e.g. https://hc-ping.com/<uuid>); alerts if pings stop
+    "healthcheck_every_s": 300,
+    "status_bind": "127.0.0.1",   # read-only status page; publish to the phone with `tailscale serve`
+    "status_port": 8765,
+}
+
+CHARGE = 2
+DISCHARGE = 3
+SLOTS = [(10 << 24) | (0 << 16) | (240 << 8) | CHARGE, (17 << 24) | (0 << 16) | (240 << 8) | DISCHARGE, 0, 0, 0, 0]
+DAYS = ("Sun", "Mon", "Tus", "Wen", "Thu", "Fri", "Sat")
+SELF_CONSUMPTION = 2
+CUSTOM = 4
+MODE_NAME = {SELF_CONSUMPTION: "Self-consumption", CUSTOM: "Custom"}
+
+SSL_CTX = ssl.create_default_context()
+SSL_CTX.check_hostname = False
+SSL_CTX.verify_mode = ssl.CERT_NONE
+
+
+def load_config() -> dict:
+    cfg = json.loads(json.dumps(DEFAULTS))
+    if CONFIG_PATH.exists():
+        user = json.loads(CONFIG_PATH.read_text())
+        rates = {**cfg["rates"], **user.pop("rates", {})}
+        cfg.update(user)
+        cfg["rates"] = rates
+    missing = [k for k in ("dongle", "battery_sn") if not cfg[k]]
+    if missing:
+        sys.exit(f"Set {', '.join(missing)} in {CONFIG_PATH}")
+    return cfg
+
+
+CFG = load_config()
+DRY_RUN = "--dry-run" in sys.argv or "--status" in sys.argv
+
+
+EVENTS: deque = deque(maxlen=30)  # recent actions and notifications for the status page
+
+
+# ---------------------------------------------------------------- logging and notifications
+
+def log(msg: str) -> None:
+    line = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+    if msg.startswith(("NOTIFY", "SET", "error")):
+        EVENTS.appendleft(line)
+    print(line, flush=True)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with LOG_PATH.open("a") as f:
+        f.write(line + "\n")
+
+
+def notify(msg: str, title: str = "Solar battery") -> None:
+    log(f"NOTIFY {msg}")
+    if "--status" in sys.argv:
+        return
+    try:
+        script = f"display notification {json.dumps(msg)} with title {json.dumps(title)}"
+        subprocess.run(["osascript", "-e", script], timeout=10, capture_output=True)
+    except Exception as err:  # noqa: BLE001
+        log(f"mac notification failed: {err}")
+    topic = CFG.get("ntfy_topic")
+    if topic:
+        try:
+            req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=msg.encode(), headers={"Title": title})
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception as err:  # noqa: BLE001
+            log(f"ntfy failed: {err}")
+
+
+_last_ping = 0.0
+
+
+def healthcheck(ok: bool, force: bool = False) -> None:
+    """Ping the dead-man check: success while the inverter is reachable, /fail when it is not."""
+    global _last_ping
+    url = CFG.get("healthcheck_url")
+    if not url or DRY_RUN:
+        return
+    if ok and not force and time.time() - _last_ping < CFG["healthcheck_every_s"]:
+        return
+    try:
+        urllib.request.urlopen(url.rstrip("/") + ("" if ok else "/fail"), timeout=10).read()
+        if ok:
+            _last_ping = time.time()
+    except Exception as err:  # noqa: BLE001
+        log(f"healthcheck ping failed: {err}")
+
+
+# ---------------------------------------------------------------- read-only status page
+
+STATUS: dict = {"started": dt.datetime.now().isoformat(timespec="seconds")}
+SAMPLES: list = []  # today's one-minute samples: [epoch, soc, pv, batt, grid, load]
+
+
+def samples_path(day: str) -> Path:
+    return DATA_DIR / f"samples-{day}.json"
+
+
+def load_samples() -> None:
+    try:
+        SAMPLES[:] = json.loads(samples_path(dt.date.today().isoformat()).read_text())
+    except Exception:  # noqa: BLE001
+        SAMPLES.clear()
+
+
+def record_sample(d: dict, now: dt.datetime) -> None:
+    if SAMPLES and dt.date.fromtimestamp(SAMPLES[-1][0]) != now.date():
+        SAMPLES.clear()
+        for old in DATA_DIR.glob("samples-*.json"):
+            if old.stem < f"samples-{(now.date() - dt.timedelta(days=7)).isoformat()}":
+                old.unlink(missing_ok=True)
+    SAMPLES.append([int(now.timestamp()), d["soc"], round(d["pv"]), round(d["batt"]), round(d["grid"]), round(d["load"])])
+    if not DRY_RUN and (now.minute % 5 == 0 or len(SAMPLES) == 1):
+        tmp = samples_path(now.date().isoformat()).with_suffix(".tmp")
+        tmp.write_text(json.dumps(SAMPLES, separators=(",", ":")))
+        tmp.replace(samples_path(now.date().isoformat()))
+
+
+def start_status_server() -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    page = HERE / "status.html"
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, body: bytes, ctype: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802 - http.server API
+            path = self.path.split("?")[0]
+            if path in ("/", "/index.html"):
+                self._send(200, page.read_bytes(), "text/html; charset=utf-8")
+            elif path == "/api/status":
+                self._send(200, json.dumps({**STATUS, "events": list(EVENTS)}).encode(), "application/json")
+            elif path == "/api/samples":
+                self._send(200, json.dumps(SAMPLES, separators=(",", ":")).encode(), "application/json")
+            else:
+                self._send(404, b"not found", "text/plain")
+
+        def log_message(self, *args) -> None:  # keep the controller log clean
+            pass
+
+    try:
+        srv = ThreadingHTTPServer((CFG["status_bind"], int(CFG["status_port"])), Handler)
+    except OSError as err:
+        log(f"status page not started: {err}")
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log(f"status page on http://{CFG['status_bind']}:{CFG['status_port']}/")
+
+
+def update_status(d: dict, state: dict, now: dt.datetime) -> None:
+    tot, r = state.get("totals", {}), CFG["rates"]
+    buy = sum(tot.get(k, 0) * r[k] for k in ("shoulder", "peak", "offpeak")) / 100
+    sell = sum(tot.get(k, 0) * r[k] for k in ("fit_evening", "fit_other")) / 100
+    STATUS.pop("error", None)
+    STATUS.update({
+        "time": now.isoformat(timespec="seconds"),
+        "soc": d["soc"], "pv": d["pv"], "batt": d["batt"], "grid": d["grid"], "load": d["load"],
+        "mode": MODE_NAME.get(d["mode"], str(d["mode"])), "pin": d["pin"], "pout": d["pout"],
+        "target": CFG["target_9pm"], "battery_kwh": CFG["battery_kwh"],
+        "plan_kwh": state.get("plan_kwh", 0), "import_period": import_period(now), "export_period": export_period(now),
+        "totals": {k: round(v, 2) for k, v in tot.items() if isinstance(v, float)}, "partial": bool(tot.get("partial")),
+        "money": {"buy": round(buy, 2), "sell": round(sell, 2), "supply": round(r["supply"] / 100, 2),
+                  "net": round(buy - sell + r["supply"] / 100, 2)},
+        "car": state.get("car_advice_now"), "dry_run": DRY_RUN,
+    })
+
+
+# ---------------------------------------------------------------- dongle
+
+def _request(path: str, body: dict | None = None) -> dict:
+    data = json.dumps(body).encode() if body is not None else None
+    last = None
+    for base, ctx in ((f"https://{CFG['dongle']}", SSL_CTX), (f"http://{CFG['dongle']}:8484", None)):
+        try:
+            req = urllib.request.Request(f"{base}/{path}", data=data, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=20, context=ctx) as r:
+                text = r.read().decode(errors="replace").strip()
+            return json.loads(text) if text.startswith("{") else {"raw": text}
+        except Exception as err:  # noqa: BLE001
+            last = err
+    raise RuntimeError(f"dongle {path}: {last}")
+
+
+def read() -> dict:
+    sn = CFG["battery_sn"]
+    bat = _request(f"getdevdata.cgi?device=4&sn={sn}")
+    info = _request("getdev.cgi?device=4")
+    inv = _request("getdev.cgi?device=2")["inv"][0]
+    meter = _request("getting.cgi", {"cmd": "get_meter_data_req"})["payload"]
+    sched = _request("getdefine.cgi")
+    pac = float(inv.get("pac", 0))
+    grid = float(meter["power"])  # + import, - export
+    return {
+        "soc": float(bat["soc"]),
+        "batt": float(bat["pb"]),  # + discharging, - charging
+        "pv": float(bat["ppv"]),
+        "grid": grid,
+        "load": max(pac + grid, 0.0),
+        "i_total": float(meter["i_total"]),
+        "o_total": float(meter["o_total"]),
+        "mode": int(info["mod_r"]),
+        "info": info,
+        "pin": int(sched["Pin"]),
+        "pout": int(sched["Pout"]),
+        "sched": sched,
+    }
+
+
+LAST_WRITE_ALERT = 0.0
+
+
+def write_verified(what: str, write, check, tries: int = 3) -> None:
+    """Write a setting, read it back, and retry: the dongle can answer OK without applying it."""
+    for attempt in range(1, tries + 1):
+        resp = write()
+        for _ in range(3):
+            time.sleep(3)
+            try:
+                if check():
+                    return
+            except Exception:  # noqa: BLE001 - a failed read-back counts as not applied
+                pass
+        log(f"{what} write not applied (attempt {attempt}, dongle replied {str(resp)[:80]})")
+    global LAST_WRITE_ALERT
+    if time.time() - LAST_WRITE_ALERT > 1800:
+        LAST_WRITE_ALERT = time.time()
+        notify(f"The inverter did not accept a {what} change after {tries} tries. Check the controller log.")
+    raise RuntimeError(f"{what} write not applied")
+
+
+def set_mode(d: dict, mode: int, why: str) -> None:
+    if d["mode"] == mode:
+        return
+    log(f"SET mode {MODE_NAME.get(d['mode'], d['mode'])} -> {MODE_NAME[mode]} ({why})")
+    if DRY_RUN:
+        return
+    info = d["info"]
+    body = {"value": {"type": info["type"], "mod_r": mode, "sn": CFG["battery_sn"],
+                      "discharge_max": info["discharge_max"], "charge_max": info["charge_max"],
+                      "muf": info["muf"], "mod": info["mod"], "num": info["num"]},
+            "device": 4, "action": "setbattery"}
+    write_verified("mode", lambda: _request("setting.cgi", body),
+                   lambda: int(_request("getdev.cgi?device=4")["mod_r"]) == mode)
+    d["mode"] = mode
+
+
+def set_powers(d: dict, pin: int | None = None, pout: int | None = None, why: str = "") -> None:
+    pin = d["pin"] if pin is None else int(pin)
+    pout = d["pout"] if pout is None else int(pout)
+    slots_ok = all(d["sched"].get(day) == SLOTS for day in DAYS)
+    if pin == d["pin"] and pout == d["pout"] and slots_ok:
+        return
+    log(f"SET Pin {d['pin']} -> {pin} W, Pout {d['pout']} -> {pout} W{'' if slots_ok else ', schedule restored'} ({why})")
+    if DRY_RUN:
+        return
+    value = {"Pin": pin, "Pout": pout, **{day: SLOTS for day in DAYS}}
+
+    def applied() -> bool:
+        cur = _request("getdefine.cgi")
+        return int(cur["Pin"]) == pin and int(cur["Pout"]) == pout
+
+    write_verified("Pin/Pout", lambda: _request("setting.cgi", {"value": value, "device": 4, "action": "setdefine"}), applied)
+    d["pin"], d["pout"] = pin, pout
+    d["sched"] = {**d["sched"], **value}
+
+
+def failsafe(d: dict, why: str) -> None:
+    set_mode(d, CUSTOM, why)
+    set_powers(d, CFG["failsafe_pin_w"], CFG["failsafe_pout_w"], why)
+
+
+# ---------------------------------------------------------------- state
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_PATH.read_text())
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_state(s: dict) -> None:
+    if DRY_RUN:
+        return
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s, indent=1))
+    tmp.replace(STATE_PATH)
+
+
+# ---------------------------------------------------------------- solar model
+
+def sun_times(day: dt.date) -> tuple[float, float]:
+    """Sunrise and sunset as local timestamps (NOAA approximation)."""
+    lat, lon = math.radians(CFG["latitude"]), CFG["longitude"]
+    n = day.timetuple().tm_yday
+    g = 2 * math.pi / 365 * (n - 1)
+    eqt = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g) - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g)
+            + 0.000907 * math.sin(2 * g) - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    ha = math.degrees(math.acos(math.cos(math.radians(90.833)) / (math.cos(lat) * math.cos(decl)) - math.tan(lat) * math.tan(decl)))
+    midnight_utc = dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc).timestamp()
+    rise = midnight_utc + (720 - 4 * (lon + ha) - eqt) * 60
+    sset = midnight_utc + (720 - 4 * (lon - ha) - eqt) * 60
+    return rise, sset
+
+
+def today_ts(hh: int, mm: int = 0, day: dt.date | None = None) -> float:
+    return dt.datetime.combine(day or dt.date.today(), dt.time(hh, mm)).timestamp()
+
+
+def solar_model(pv_avg: float, t: float | None = None) -> dict:
+    """Clear-sky sine shape from sunrise to sunset, scaled to the last 20 minutes of real output."""
+    t = time.time() if t is None else t
+    rise, sset = sun_times(dt.date.fromtimestamp(t))
+    rise, sset = rise + 900, sset - 900
+    span = sset - rise
+    ph_now = math.pi * (min(max(t, rise), sset) - rise) / span
+    peak_kw = min(pv_avg / 1000 / max(math.sin(ph_now), 0.25), CFG["clear_sky_peak_kw"])
+    return {"rise": rise, "sset": sset, "span": span, "peak_kw": peak_kw}
+
+
+def solar_kwh(model: dict, t1: float, t2: float) -> float:
+    """Expected solar energy between two timestamps."""
+    rise, sset, span = model["rise"], model["sset"], model["span"]
+    t1, t2 = min(max(t1, rise), sset), min(max(t2, rise), sset)
+    if t2 <= t1:
+        return 0.0
+    ph1, ph2 = math.pi * (t1 - rise) / span, math.pi * (t2 - rise) / span
+    return model["peak_kw"] * span / 3600 / math.pi * (math.cos(ph1) - math.cos(ph2))
+
+
+def need_kwh(soc: float) -> float:
+    return max(100 - soc, 0) * CFG["battery_kwh"] / 100 * 1.05
+
+
+def midday_plan(d: dict, pv_avg: float, load_avg: float, start: bool, mode_now: int, base_w: float = 800.0) -> dict:
+    """Grid top-up needed before 2pm so the battery is full by 5pm.
+
+    Before 2pm the real load is assumed to continue (a charging car takes solar the battery would get).
+    After 2pm only the normal house load is assumed, because the Tesla advice says to stop or to use surplus only.
+    """
+    now = time.time()
+    day = dt.date.fromtimestamp(now)
+    model = solar_model(pv_avg, now)
+    t2, t5 = today_ts(14, day=day), min(today_ts(17, day=day), model["sset"])
+    h_before = max((t2 - now) / 3600, 0)
+    h_after = max((t5 - max(now, t2)) / 3600, 0)
+    solar_before = solar_kwh(model, now, t2)
+    solar_after = solar_kwh(model, max(now, t2), t5)
+    spare_kwh = max(solar_before - load_avg / 1000 * h_before, 0) + max(solar_after - base_w * 1.2 / 1000 * h_after, 0)
+    need = need_kwh(d["soc"])
+    grid_kwh = max(need - CFG["solar_trust"] * spare_kwh, 0)
+    hours_to_2 = max(h_before, 0.25)
+    spare_w = max(pv_avg - load_avg, 0)
+    ceiling = min(max(CFG["pin_ceiling_w"], spare_w + 300), CFG["batt_max_charge_w"])
+    pin = min(ceiling, max(spare_w + grid_kwh * 1000 / hours_to_2, 500), CFG["grid_limit_w"] - d["load"] + d["pv"])
+    pin = int(max(pin, 0) // 100 * 100)
+    use_grid = grid_kwh >= 2 or (grid_kwh >= 1 and start) or (grid_kwh >= 0.5 and not start and mode_now == CUSTOM)
+    return {"solar_kwh": solar_before + solar_after, "spare_kwh": spare_kwh, "need_kwh": need, "grid_kwh": grid_kwh,
+            "pin": pin, "grid_rate_w": grid_kwh * 1000 / hours_to_2, "use_grid": use_grid, "pin_squeezed": pin < grid_kwh * 1000 / hours_to_2 - 300}
+
+
+VOLTS = 240
+MIN_AMPS, MAX_AMPS = 6, 32
+
+
+def car_advice(d: dict, pv_avg: float, load_recent: float, base_w: float, now: dt.datetime) -> dict:
+    """Largest Tesla charge current that still lets the home battery be full by 5pm.
+
+    10am-2pm (11c): the car may use the grid, but must leave room under the main-switch limit for the battery to charge
+    at the rate it needs. After 2pm the grid costs 32c (41.9c from 4pm on weekdays), so the car may use only solar the
+    battery will not need.
+    """
+    t = now.timestamp()
+    day = now.date()
+    model = solar_model(pv_avg, t)
+    t2, t5 = today_ts(14, day=day), min(today_ts(17, day=day), model["sset"])
+    car_end = today_ts(16, day=day) if now.weekday() < 5 else t5
+    need = need_kwh(d["soc"])
+    trust = CFG["solar_trust"]
+    car_w_now = max(load_recent - base_w, 0)
+    car_w_now = car_w_now if car_w_now >= MIN_AMPS * VOLTS * 0.8 else 0.0
+    if t < t2:
+        h_after = max((t5 - t2) / 3600, 0)
+        spare_after = max(solar_kwh(model, t2, t5) - base_w * 1.2 / 1000 * h_after, 0)
+        h_before = max((t2 - t) / 3600, 0.25)
+        battery_w = min(max(need - trust * spare_after, 0) * 1000 / h_before, 10000)
+        if d["soc"] >= 99:
+            battery_w = 0.0
+        car_w = CFG["grid_limit_w"] - base_w - battery_w + pv_avg
+        if d["soc"] >= 99:
+            reason = "The home battery is full."
+        elif battery_w > 0:
+            reason = (f"That still leaves {battery_w / 1000:.1f} kW for the home battery under the main switch limit, "
+                      "enough for it to be full by 5pm.")
+        else:
+            reason = "Solar after 2pm is expected to fill the home battery."
+        cheap = True
+    elif t < car_end:
+        h = max((car_end - t) / 3600, 0.1)
+        h5 = max((t5 - t) / 3600, 0.1)
+        surplus = trust * max(solar_kwh(model, t, t5) - base_w * 1.2 / 1000 * h5, 0) - need
+        car_w = min(surplus * 1000 / h, max(pv_avg - base_w, 0)) if surplus > 0 else 0.0
+        if d["soc"] >= 99:
+            car_w = max(pv_avg - base_w, 0)
+        reason = (f"The home battery still needs {need:.0f} kWh by 5pm." if surplus <= 0 and d["soc"] < 99
+                  else "This uses only solar the home battery will not need.")
+        cheap = False
+    else:
+        return {"amps": 0, "car_amps": round(car_w_now / VOLTS), "cheap": False, "need": need, "car_w": car_w_now,
+                "reason": "The evening price period has started and the home battery is about to export."}
+    amps = int(min(max(car_w, 0) // VOLTS, MAX_AMPS))
+    if amps < MIN_AMPS:
+        amps = 0
+    return {"amps": amps, "car_amps": round(car_w_now / VOLTS), "reason": reason, "cheap": cheap, "need": need,
+            "car_w": car_w_now}
+
+
+# ---------------------------------------------------------------- tariffs and daily totals
+
+def import_period(t: dt.datetime) -> str:
+    h = t.hour
+    if 10 <= h < 14:
+        return "shoulder"
+    if t.weekday() < 5 and 16 <= h < 20:
+        return "peak"
+    return "offpeak"
+
+
+def export_period(t: dt.datetime) -> str:
+    return "fit_evening" if 17 <= t.hour < 21 else "fit_other"
+
+
+def account(state: dict, d: dict, now: dt.datetime) -> None:
+    day = now.date().isoformat()
+    tot = state.setdefault("totals", {})
+    if tot.get("day") != day:
+        tot.clear()
+        tot.update({"day": day, "shoulder": 0.0, "peak": 0.0, "offpeak": 0.0, "fit_evening": 0.0, "fit_other": 0.0})
+    last = state.get("last_meter")
+    if last and 0 <= d["i_total"] - last[0] < 20 and 0 <= d["o_total"] - last[1] < 20:
+        tot[import_period(now)] += d["i_total"] - last[0]
+        tot[export_period(now)] += d["o_total"] - last[1]
+    state["last_meter"] = [d["i_total"], d["o_total"]]
+
+
+def daily_summary(state: dict, d: dict) -> None:
+    tot, r = state.get("totals", {}), CFG["rates"]
+    buy = sum(tot.get(k, 0) * r[k] for k in ("shoulder", "peak", "offpeak")) / 100
+    sell = sum(tot.get(k, 0) * r[k] for k in ("fit_evening", "fit_other")) / 100
+    net = buy - sell + r["supply"] / 100
+    notify(
+        f"Today: bought {tot.get('shoulder', 0):.1f} kWh shoulder, {tot.get('peak', 0):.1f} peak, {tot.get('offpeak', 0):.1f} off-peak "
+        f"(${buy:.2f}); sold {tot.get('fit_evening', 0):.1f} kWh 5-9pm and {tot.get('fit_other', 0):.1f} other (${sell:.2f}); "
+        f"supply ${r['supply'] / 100:.2f}. Net ${net:.2f}. Battery {d['soc']:.0f}%."
+        + (" (Counted only since the controller started today.)" if tot.get("partial") else ""),
+        "Solar daily summary",
+    )
+
+
+# ---------------------------------------------------------------- main loop
+
+def at(now: dt.datetime, hh: int, mm: int) -> bool:
+    return now.hour == hh and now.minute == mm
+
+
+def minutes(now: dt.datetime) -> int:
+    return now.hour * 60 + now.minute
+
+
+def follow_pin(d: dict, state: dict, now: dt.datetime) -> None:
+    """Adjust Pin from the meter: grid import should stay near the planned rate, and nothing should export."""
+    g = state.setdefault("grid_recent", [])
+    g.append(d["grid"])
+    del g[:-2]
+    if len(g) < 2 or time.time() - state.get("follow_t", 0) < 110:
+        return
+    grid = sum(g) / 2
+    rate = state["grid_rate_w"]
+    top = min(CFG["batt_max_charge_w"], CFG["grid_limit_w"] - d["load"] + d["pv"])
+    if grid < -CFG["export_trigger_w"] and d["pin"] < top:
+        pin, why = d["pin"] - grid + 300, "solar spike, charge it instead of exporting"
+    elif grid > rate + 2000:
+        pin, why = d["pin"] - (grid - rate - 500), "clouds, keep grid near plan"
+    else:
+        return
+    pin = int(min(max(pin, 500), top) // 100 * 100)
+    if abs(pin - d["pin"]) < 300:
+        return
+    set_powers(d, pin=pin, why=why)
+    state["follow_t"] = time.time()
+    g.clear()
+
+
+def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
+    m = minutes(now)
+    day = now.date().isoformat()
+    hist.append((d["pv"], d["load"]))
+    pv_avg = sum(x[0] for x in hist) / len(hist)
+    load_avg = sum(x[1] for x in hist) / len(hist)
+    recent = list(hist)[-5:]
+    load_recent = sum(x[1] for x in recent) / len(recent)
+    # Normal house load (no car): median of the last 3 hours of samples below 2.5 kW.
+    base_samples = state.setdefault("base_samples", [])
+    if d["load"] < 2500:
+        base_samples.append(round(d["load"]))
+        del base_samples[:-180]
+    base_w = min(max(sorted(base_samples)[len(base_samples) // 2] if len(base_samples) >= 10 else 800, 300), 2500)
+    target = CFG["target_9pm"]
+    done = state.setdefault("done", {})
+    if done.get("day") != day:
+        done.clear()
+        done["day"] = day
+
+    # Main switch guard: always on.
+    if d["grid"] > CFG["guard_trip_w"] and d["batt"] < -500:
+        state["guard_hits"] = state.get("guard_hits", 0) + 1
+        if state["guard_hits"] >= 2:
+            pin = int(max(d["pin"] - (d["grid"] - (CFG["grid_limit_w"] - 500)), 0) // 100 * 100)
+            set_powers(d, pin=pin, why="main switch guard")
+            notify(f"Grid draw {d['grid'] / 1000:.1f} kW is close to the main switch limit. Charge power cut to {pin / 1000:.1f} kW.")
+            state["guard_hits"] = 0
+    else:
+        state["guard_hits"] = 0
+
+    # Midday: 09:58 start, then every 15 minutes until 13:58.
+    if 9 * 60 + 58 <= m < 13 * 60 + 58 and (m == 9 * 60 + 58 or m % 15 == 0 or not done.get("midday_start")):
+        start = not done.get("midday_start")
+        done["midday_start"] = True
+        p = midday_plan(d, pv_avg, load_avg, start, d["mode"], base_w)
+        summary = (f"Battery {d['soc']:.0f}%, needs {p['need_kwh']:.0f} kWh to be full. "
+                   f"Spare solar expected by 5pm: about {p['spare_kwh']:.0f} kWh.")
+        log(f"midday plan: {summary} grid {p['grid_kwh']:.1f} kWh, pin {p['pin']} W, use_grid {p['use_grid']}")
+        state["plan_kwh"] = round(p["grid_kwh"] if p["use_grid"] else 0, 1)
+        state["grid_rate_w"] = round(p["grid_rate_w"]) if p["use_grid"] else 0
+        if p["use_grid"]:
+            was = d["mode"]
+            if abs(p["pin"] - d["pin"]) >= 300 or was != CUSTOM:
+                set_powers(d, pin=p["pin"], why="midday grid top-up")
+            set_mode(d, CUSTOM, "midday grid top-up")
+            if was != CUSTOM or start:
+                notify(f"Charge plan at {now:%-I:%M%p}: {summary} Buying about {p['grid_kwh']:.0f} kWh from the grid before 2pm "
+                       f"at 11c (charge power {p['pin'] / 1000:.1f} kW); solar fills the rest by 5pm.")
+        else:
+            was = d["mode"]
+            set_mode(d, SELF_CONSUMPTION, "solar only")
+            if was != SELF_CONSUMPTION or start:
+                notify(f"Charge plan at {now:%-I:%M%p}: {summary} Solar only, no grid charging.")
+
+    # Between plan runs while grid-charging: make Pin follow solar so a sunny spell charges the battery
+    # instead of exporting at 3c, and ease off when clouds make the grid supply more than planned.
+    if 10 * 60 <= m < 14 * 60 and d["mode"] == CUSTOM and state.get("grid_rate_w"):
+        follow_pin(d, state, now)
+
+    # 14:00: back to Custom (behaves like self-consumption outside a slot) so a stop later still exports.
+    if 14 * 60 <= m < 16 * 60 + 55 and not done.get("afternoon"):
+        failsafe(d, "after the charge window")
+        done["afternoon"] = True
+
+    # 16:30 export outlook.
+    if 16 * 60 + 30 <= m < 16 * 60 + 55 and not done.get("outlook"):
+        done["outlook"] = True
+        sell = max((d["soc"] - target) * CFG["battery_kwh"] / 100, 0)
+        notify(f"Battery {d['soc']:.0f}% at {now:%-I:%M%p}. Plan: export about {sell:.0f} kWh 5-9pm at 28c, leaving {target}% at 9pm.")
+
+    # Evening export: 16:57 start, then every 30 minutes until 20:45.
+    if 16 * 60 + 57 <= m < 20 * 60 + 45 and (m % 30 == 0 or not done.get("export_start")):
+        first = not done.get("export_start")
+        done["export_start"] = True
+        start_t = max(now, now.replace(hour=17, minute=0, second=0, microsecond=0))
+        hours = max((now.replace(hour=21, minute=0, second=0, microsecond=0) - start_t).total_seconds() / 3600, 0.25)
+        pout = int(round(min(max((d["soc"] - target) * CFG["battery_kwh"] * 10 / hours, 0), 10000) / 100) * 100)
+        log(f"export plan: soc {d['soc']:.0f}%, target {target}%, {hours:.2f} h left, pout {pout} W, load {d['load']:.0f} W")
+        if d["soc"] <= target + 1 or pout <= d["load"] + 300:
+            if d["mode"] == CUSTOM:
+                set_mode(d, SELF_CONSUMPTION, "export target reached")
+                notify(f"No export now: battery is at {d['soc']:.0f}% against a 9pm target of {target}%. The battery will only run the house.")
+        else:
+            set_mode(d, CUSTOM, "evening export")
+            if abs(pout - d["pout"]) >= 300:
+                set_powers(d, pout=pout, why="evening export")
+            if first:
+                notify(f"Export starting: battery {d['soc']:.0f}%, discharge power {pout / 1000:.1f} kW to reach {target}% at 9pm.")
+
+    # 21:00: safe defaults for overnight and for tomorrow if nobody is steering.
+    if m >= 21 * 60 and not done.get("night"):
+        failsafe(d, "end of export window")
+        done["night"] = True
+
+    # 21:05 daily summary.
+    if m >= 21 * 60 + 5 and not done.get("summary"):
+        done["summary"] = True
+        daily_summary(state, d)
+
+    try:
+        tesla_step(d, state, now, pv_avg, load_avg, load_recent, base_w)
+    except Exception as err:  # noqa: BLE001 - advice must never stop battery control
+        log(f"tesla advice error: {type(err).__name__}: {err}")
+
+
+def tesla_step(d: dict, state: dict, now: dt.datetime, pv_avg: float, load_avg: float,
+               load_recent: float, base_w: float) -> None:
+    """Charging advice for the Tesla (home Thursday to Sunday; away 8am-5pm Monday to Wednesday).
+
+    Besides the fixed reminders, a live check every 5 minutes from 10am compares the car's draw (house load minus the
+    normal house load) with the largest current that still lets the home battery be full by 5pm, and says when to
+    lower, stop, start or raise the charge current.
+    """
+    m, wd = minutes(now), now.weekday()
+    done = state["done"]
+    home_day = wd in (3, 4, 5, 6)
+    streak = state.setdefault("tesla_streak", {"night_load": 0})
+    last = state.setdefault("tesla_last", {})
+
+    def once(key: str, start: int, end: int) -> bool:
+        if start <= m < end and not done.get(key):
+            done[key] = True
+            return True
+        return False
+
+    def cooled(key: str, hours: float) -> bool:
+        if time.time() - last.get(key, 0) > hours * 3600:
+            last[key] = time.time()
+            return True
+        return False
+
+    def amps_text(a: int) -> str:
+        return f"{a} A (about {a * VOLTS / 1000:.1f} kW)"
+
+    def remember(kind: str, amps: int) -> None:
+        state["car_last_advice"] = {"kind": kind, "amps": amps, "t": time.time()}
+
+    if home_day and once("tesla_window", 9 * 60 + 50, 9 * 60 + 58):
+        adv = car_advice(d, pv_avg, load_recent, base_w, now.replace(hour=10, minute=0))
+        extra = ("Charge to about 90% today; that covers Monday to Wednesday driving (about 25 kWh)." if wd == 6
+                 else "Top up to your usual limit.")
+        if adv["amps"]:
+            notify(f"Tesla: charge between 10am and 2pm today at 11c, at up to {amps_text(adv['amps'])}. {adv['reason']} "
+                   f"I will tell you if it needs to change. {extra}", "Tesla")
+            remember("plan", adv["amps"])
+        else:
+            notify("Tesla: wait before charging; the home battery needs the full grid allowance this morning. "
+                   f"I will tell you when there is room. {extra}", "Tesla")
+            remember("stop", 0)
+
+    # Live advice every 5 minutes from 10am until the car should stop (4pm weekdays, 5pm weekends).
+    car_stop_m = 16 * 60 if wd < 5 else 16 * 60 + 55
+    if 10 * 60 <= m < car_stop_m and m % 5 == 0 and done.get("car_check") != m:
+        done["car_check"] = m
+        adv = car_advice(d, pv_avg, load_recent, base_w, now)
+        state["car_advice_now"] = adv
+        car_a, ok_a = adv["car_amps"], adv["amps"]
+        prev = state.get("car_last_advice") or {}
+        since = time.time() - prev.get("t", 0)
+        kind, msg = None, None
+        if car_a >= MIN_AMPS - 1:  # the car (or another big load) is charging
+            if ok_a == 0:
+                kind = "stop"
+                msg = (f"Tesla: stop charging now. The car is drawing about {amps_text(car_a)}. {adv['reason']}"
+                       + ("" if adv["cheap"] else " Grid power now costs 32c or more."))
+            elif car_a > ok_a + 2:
+                kind = "lower"
+                msg = f"Tesla: lower the charge current from about {car_a} A to {amps_text(ok_a)}. {adv['reason']}"
+            elif ok_a >= car_a + 6 and home_day:
+                kind = "raise"
+                msg = f"Tesla: you can raise the charge current to {amps_text(ok_a)}. {adv['reason']}"
+        elif home_day and ok_a >= MIN_AMPS and (adv["cheap"] or d["soc"] >= 95):
+            kind = "start"
+            msg = (f"Tesla: good time to charge, at up to {amps_text(ok_a)}"
+                   + (" at 11c until 2pm. " if adv["cheap"] else " from spare solar. ") + adv["reason"])
+        if kind:
+            changed = kind != prev.get("kind")
+            much_lower = kind in ("lower", "stop") and ok_a <= prev.get("amps", 99) - 4
+            if kind in ("raise", "start"):
+                # Start only after an earlier "stop"; the 9:50am and 1:50pm messages already cover the rest.
+                send = since >= 30 * 60 and (prev.get("kind") == "stop" if kind == "start" else changed)
+            else:
+                send = changed or much_lower or since >= 30 * 60
+            if send:
+                notify(msg, "Tesla")
+                remember(kind, ok_a)
+
+    if home_day and once("tesla_window_end", 13 * 60 + 50, 13 * 60 + 58):
+        adv = car_advice(d, pv_avg, load_recent, base_w, now.replace(hour=14, minute=5))
+        if adv["amps"]:
+            notify(f"Tesla: the cheap rate ends at 2pm. After 2pm charge at no more than {amps_text(adv['amps'])} and stop "
+                   f"by {'4pm' if wd < 5 else '5pm'}. {adv['reason']}", "Tesla")
+            remember("lower", adv["amps"])
+        else:
+            notify(f"Tesla: the cheap rate ends at 2pm. Stop charging at 2pm; after 2pm the grid costs 32c. {adv['reason']}",
+                   "Tesla")
+            remember("stop", 0)
+
+    stop_at = 15 * 60 + 50 if wd < 5 else 16 * 60 + 50
+    if once("tesla_stop", stop_at, stop_at + 5) and load_avg > 3000:
+        notify(f"A large load of about {load_avg / 1000:.1f} kW is running. If it is the Tesla, stop charging now: "
+               f"{'from 4pm the grid costs 41.9c, and ' if wd < 5 else ''}from 5pm the home battery is selling at 28c.", "Tesla")
+
+    night = m >= 21 * 60 or m < 7 * 60
+    streak["night_load"] = streak.get("night_load", 0) + 1 if night and d["load"] > 3000 else 0
+    if streak["night_load"] >= 10 and cooled("night_load", 10):
+        notify(f"A large load of about {d['load'] / 1000:.1f} kW is running on the home battery (now {d['soc']:.0f}%). "
+               "If it is the Tesla, it is using the charge kept for the house; once the battery reaches its minimum the grid "
+               "supplies it at 32c. Unless the car needs it for tomorrow, set it to start charging at 10am.", "Tesla")
+
+    if wd in (0, 1, 2) and once("tesla_evening", 17 * 60 + 15, 17 * 60 + 25):
+        if wd == 2:
+            notify("Tesla: no need to charge tonight. Charge tomorrow (Thursday) between 10am and 2pm at 11c.", "Tesla")
+        else:
+            notify("Tesla: only charge tonight if the car lacks range for tomorrow (about 8 kWh for 50 km). Overnight it comes "
+                   "from the home battery first and then the grid at 32c, so charge just what is needed and start after 9pm.",
+                   "Tesla")
+
+
+def decide_on_start(d: dict, now: dt.datetime) -> None:
+    """Put the inverter in the safe state unless a control window will steer it within a minute."""
+    m = minutes(now)
+    if not (9 * 60 + 58 <= m < 13 * 60 + 58 or 16 * 60 + 57 <= m < 20 * 60 + 45):
+        failsafe(d, "controller start")
+
+
+def main() -> None:
+    state = load_state()
+    hist: deque = deque(maxlen=20)  # 20 one-minute samples
+    if "--status" in sys.argv:
+        d = read()
+        print(json.dumps({k: v for k, v in d.items() if k not in ("info", "sched")}, indent=1))
+        print("mode:", MODE_NAME.get(d["mode"]), "slots ok:", all(d["sched"].get(x) == SLOTS for x in DAYS))
+        rise, sset = sun_times(dt.date.today())
+        print("sunrise", dt.datetime.fromtimestamp(rise).strftime("%H:%M"), "sunset", dt.datetime.fromtimestamp(sset).strftime("%H:%M"))
+        p = midday_plan(d, d["pv"], d["load"], True, d["mode"])
+        print("midday plan if run now:", {k: round(v, 1) if isinstance(v, float) else v for k, v in p.items()})
+        return
+    if not DRY_RUN:
+        import fcntl
+
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        lock = (DATA_DIR / "controller.lock").open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("another controller is running; waiting for it to stop")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+    log(f"controller started{' (dry run)' if DRY_RUN else ''}")
+    load_samples()
+    start_status_server()
+    fails = 0
+    first = True
+    while True:
+        now = dt.datetime.now()
+        try:
+            d = read()
+            fails_before, fails = fails, 0
+            if first:
+                first = False
+                if state.get("totals", {}).get("day") != now.date().isoformat():
+                    state["totals"] = {"day": now.date().isoformat(), "shoulder": 0.0, "peak": 0.0, "offpeak": 0.0,
+                                       "fit_evening": 0.0, "fit_other": 0.0, "partial": True}
+                    state.pop("last_meter", None)
+                decide_on_start(d, now)
+            account(state, d, now)
+            step(d, state, hist, now)
+            state["last_ok"] = now.isoformat(timespec="seconds")
+            record_sample(d, now)
+            update_status(d, state, now)
+            save_state(state)
+            healthcheck(True, force=fails_before >= 10)
+        except Exception as err:  # noqa: BLE001
+            fails += 1
+            log(f"error: {type(err).__name__}: {err}")
+            STATUS["error"] = f"{now:%H:%M} {type(err).__name__}: {err}"
+            if fails == 10:
+                notify("Cannot reach the inverter for 10 minutes. The inverter keeps running its own schedule.")
+                healthcheck(False)
+        time.sleep(max(60 - dt.datetime.now().second, 5))
+
+
+if __name__ == "__main__":
+    main()
