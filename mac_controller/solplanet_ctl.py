@@ -44,6 +44,8 @@ DEFAULTS = {
     "target_9pm": 25,             # % left at 9pm
     "clear_sky_peak_kw": 9.5,     # ceiling for the solar estimate
     "solar_trust": 0.8,           # count only this share of expected spare solar
+    "solar_trust_good": 0.9,      # ... when today's forecast has matched real solar within forecast_good_pct
+    "forecast_good_pct": 10,
     "future_load_cap_w": 3000,    # do not assume a big load (car) runs until 5pm
     "grid_limit_w": 11500,        # planning limit for total grid draw (63 A main switch)
     "guard_trip_w": 12000,        # cut charge power above this
@@ -446,6 +448,50 @@ def learn_pv_k(state: dict, d: dict) -> None:
         PV_K["k"] = min(max(sorted(ks)[len(ks) // 2], 3.0), 18.0)
 
 
+# Today's forecast accuracy: real PV energy vs forecast PV energy since 9am (one-minute samples).
+FC_ACC: dict = {"day": "", "pv": 0.0, "fc": 0.0, "n": 0}
+
+
+def track_forecast(state: dict, d: dict, now: dt.datetime) -> None:
+    acc = state.setdefault("fc_acc", {"day": "", "pv": 0.0, "fc": 0.0, "n": 0})
+    if acc["day"] != now.date().isoformat():
+        acc.update(day=now.date().isoformat(), pv=0.0, fc=0.0, n=0, last=0)
+        if forecast_ok(time.time()):  # after a restart, catch up from today's saved samples
+            for e, soc, pv, *_ in SAMPLES:
+                fc = pv_k() * ghi_at(e)
+                if dt.datetime.fromtimestamp(e).date() == now.date() and dt.datetime.fromtimestamp(e).hour >= 9 \
+                        and soc < 98 and fc > 500:
+                    acc["pv"] += pv
+                    acc["fc"] += fc
+                    acc["n"] += 1
+                    acc["last"] = e
+    t = time.time()
+    if t - acc.get("last", 0) < 50:
+        return
+    if now.hour >= 9 and forecast_ok(t) and d["soc"] < 98:  # a full battery may cap PV
+        fc = pv_k() * ghi_at(t)
+        if fc > 500:
+            acc["pv"] += d["pv"]
+            acc["fc"] += fc
+            acc["n"] += 1
+            acc["last"] = t
+    FC_ACC.update(acc)
+
+
+def forecast_error_pct() -> float | None:
+    if FC_ACC["n"] < 60 or FC_ACC["day"] != dt.date.today().isoformat() or not FC_ACC["fc"]:
+        return None
+    return (FC_ACC["pv"] / FC_ACC["fc"] - 1) * 100
+
+
+def solar_trust() -> float:
+    """Share of expected spare solar to count on: higher once the forecast has proven itself today."""
+    err = forecast_error_pct()
+    if CFG.get("forecast") and err is not None and abs(err) <= CFG["forecast_good_pct"]:
+        return CFG["solar_trust_good"]
+    return CFG["solar_trust"]
+
+
 def solar_model(pv_avg: float, t: float | None = None) -> dict:
     """Expected solar from now on.
 
@@ -507,7 +553,7 @@ def midday_plan(d: dict, pv_avg: float, load_avg: float, start: bool, mode_now: 
     solar_after = solar_kwh(model, max(now, t2), t5)
     spare_kwh = max(solar_before - load_avg / 1000 * h_before, 0) + max(solar_after - afternoon_load_w(base_w, day) / 1000 * h_after, 0)
     need = need_kwh(d["soc"])
-    grid_kwh = max(need - CFG["solar_trust"] * spare_kwh, 0)
+    grid_kwh = max(need - solar_trust() * spare_kwh, 0)
     hours_to_2 = max(h_before, 0.25)
     spare_w = max(pv_avg - load_avg, 0)
     ceiling = min(max(CFG["pin_ceiling_w"], spare_w + 300), CFG["batt_max_charge_w"])
@@ -543,7 +589,7 @@ def car_advice(d: dict, pv_avg: float, load_recent: float, base_w: float, now: d
     t2, t5 = today_ts(14, day=day), min(today_ts(17, day=day), model["sset"])
     car_end = today_ts(16, day=day) if now.weekday() < 5 else t5
     need = need_kwh(d["soc"])
-    trust = CFG["solar_trust"]
+    trust = solar_trust()
     car_w_now = max(load_recent - base_w, 0)
     car_w_now = car_w_now if car_w_now >= MIN_AMPS * VOLTS * 0.8 else 0.0
     if t < t2:
@@ -696,7 +742,9 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
         p = midday_plan(d, pv_avg, load_avg, start, d["mode"], base_w)
         summary = (f"Battery {d['soc']:.0f}%, needs {p['need_kwh']:.0f} kWh to be full. "
                    f"Spare solar expected by 5pm: about {p['spare_kwh']:.0f} kWh.")
+        err = forecast_error_pct()
         log(f"midday plan: {summary} grid {p['grid_kwh']:.1f} kWh (fits later: {p['latest_kwh']:.1f}), "
+            f"trust {solar_trust():.0%} (forecast error {'n/a' if err is None else f'{err:+.0f}%'}), "
             f"pin {p['pin']} W, use_grid {p['use_grid']}")
         state["plan_kwh"] = round(p["grid_kwh"] if p["use_grid"] else 0, 1)
         state["grid_rate_w"] = round(p["grid_rate_w"]) if p["use_grid"] else 0
@@ -967,6 +1015,7 @@ def main() -> None:
                 except Exception as err:  # noqa: BLE001 - fall back to the sine model
                     log(f"forecast unavailable: {type(err).__name__}: {err}")
             learn_pv_k(state, d)
+            track_forecast(state, d, now)
             account(state, d, now)
             step(d, state, hist, now)
             state["last_ok"] = now.isoformat(timespec="seconds")
