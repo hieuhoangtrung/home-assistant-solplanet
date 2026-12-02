@@ -22,8 +22,8 @@ If the Mac sleeps or the controller stops, the inverter still charges 10am-2pm a
 `latitude`/`longitude` from the config rounded to 2 decimals) times a PV factor learned from the panels' real output,
 nudged toward the current output for the next 1.5 hours. If the forecast is unavailable it falls back to a clear-sky
 curve scaled to the last 20 minutes. On a hot afternoon (forecast above 26°C between 2pm and 5pm) the plan expects 400 W more house
-load per degree, up to 3 kW, for air conditioning. The plan counts 80% of the expected spare solar, or 90% once today's forecast has matched the
-panels' real output within 10% for at least an hour. Set `{"forecast": false}` in `config.json` to turn it off.
+load per degree, up to 3 kW, for air conditioning. From 11am it keeps only the share of that allowance the house has really used over the last hour, but never less than half. The plan counts 80% of the expected spare solar, or 90% once today's forecast has matched the
+panels' real output within 10% for at least an hour. Grid buying starts when at least 1 kWh would no longer fit later, and once started it continues until that drops below 0.5 kWh, so the mode does not switch back and forth every 15 minutes. Set `{"forecast": false}` in `config.json` to turn it off.
 
 ## Files
 

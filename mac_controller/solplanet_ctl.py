@@ -409,11 +409,32 @@ def afternoon_temp(day: dt.date) -> float | None:
     return max(temps) if temps else None
 
 
+def hot_extra_w(day: dt.date) -> float:
+    """Air conditioning load to expect 2-5pm from the forecast high alone."""
+    temp = afternoon_temp(day)
+    return 0.0 if temp is None else min(max(temp - CFG["hot_from_c"], 0) * CFG["hot_w_per_c"], CFG["hot_max_w"])
+
+
+def aircon_share(base_w: float, extra: float) -> float:
+    """Share of the hot-day allowance to keep, judged from the last hour of real house load (11am-5pm).
+
+    A house that is still near its normal load on a hot day is unlikely to suddenly use the full allowance,
+    so keep at least half of it. Each sample counts at most the allowance, so a charging car does not inflate it.
+    """
+    now = time.time()
+    if extra <= 0 or not 11 <= dt.datetime.fromtimestamp(now).hour < 17:
+        return 1.0
+    rows = [r for r in SAMPLES if now - 3600 <= r[0] <= now]
+    if len(rows) < 30:
+        return 1.0
+    seen = sum(min(max(r[5] - base_w, 0), extra) for r in rows) / len(rows)
+    return min(max(seen / extra, 0.5), 1.0)
+
+
 def afternoon_load_w(base_w: float, day: dt.date) -> float:
     """House load to expect 2-5pm: normal load plus air conditioning on a hot afternoon."""
-    temp = afternoon_temp(day)
-    extra = 0.0 if temp is None else min(max(temp - CFG["hot_from_c"], 0) * CFG["hot_w_per_c"], CFG["hot_max_w"])
-    return base_w * 1.2 + extra
+    extra = hot_extra_w(day)
+    return base_w * 1.2 + extra * aircon_share(base_w, extra)
 
 
 def forecast_ok(t: float) -> bool:
@@ -566,7 +587,9 @@ def midday_plan(d: dict, pv_avg: float, load_avg: float, start: bool, mode_now: 
     buy_now_kwh = max(grid_kwh - later_kwh, 0)
     if buy_now_kwh > 0:  # buy at the full rate until the next check
         pin = int(min(spare_w + rate_w, CFG["batt_max_charge_w"], CFG["grid_limit_w"] - d["load"] + d["pv"]) // 100 * 100)
-    use_grid = grid_kwh >= 0.5 and (buy_now_kwh >= 1 or (buy_now_kwh > 0 and h_before < 0.75))
+    # Start buying at 1 kWh, but once buying (Custom mode) keep going down to 0.5 kWh, so the mode does not flip every check.
+    start_kwh = 0.5 if mode_now == CUSTOM else 1.0
+    use_grid = grid_kwh >= 0.5 and (buy_now_kwh >= start_kwh or (buy_now_kwh > 0 and h_before < 0.75))
     return {"solar_kwh": solar_before + solar_after, "spare_kwh": spare_kwh, "need_kwh": need, "grid_kwh": grid_kwh,
             "deferred": grid_kwh >= 0.5 and not use_grid, "latest_kwh": later_kwh,
             "pin": pin, "grid_rate_w": rate_w, "use_grid": use_grid, "pin_squeezed": pin < grid_kwh * 1000 / hours_to_2 - 300}
@@ -745,6 +768,7 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
         err = forecast_error_pct()
         log(f"midday plan: {summary} grid {p['grid_kwh']:.1f} kWh (fits later: {p['latest_kwh']:.1f}), "
             f"trust {solar_trust():.0%} (forecast error {'n/a' if err is None else f'{err:+.0f}%'}), "
+            f"air-con allowance {aircon_share(base_w, hot_extra_w(now.date())) * hot_extra_w(now.date()):.0f} W, "
             f"pin {p['pin']} W, use_grid {p['use_grid']}")
         state["plan_kwh"] = round(p["grid_kwh"] if p["use_grid"] else 0, 1)
         state["grid_rate_w"] = round(p["grid_rate_w"]) if p["use_grid"] else 0
