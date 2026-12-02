@@ -7,11 +7,11 @@ Runs the AGL Battery Rewards plan on a Mac by talking to the Solplanet dongle di
 | 09:58, then every 15 min to 13:58 | Solar first; a charging car's load is counted until 2pm. Works out the gap that spare solar will not fill by 5pm, but buys it as late as possible: only the part that would no longer fit before 2pm (with 30 min to spare) is bought now, at the full charge rate (Custom mode with Pin); otherwise Self-consumption. While grid-charging, Pin is checked every 2 min: raised when solar would export, lowered when clouds make the grid supply well above the plan. |
 | 14:00 | Custom mode with safe default powers. Outside a slot Custom behaves like Self-consumption, so solar keeps charging. |
 | 16:30 | Export outlook notification. |
-| 16:57, then every 30 min to 20:45 | Sets Pout so the battery reaches the 9pm target (default 25%). |
+| 16:57, then every 30 min to 20:45 | Sets Pout so the battery reaches the 9pm target: at least 25%, more when recent nights needed it (see Night reserve). |
 | 21:00 | Custom mode, Pin 4.8 kW, Pout 6 kW, schedule 10-14 charge / 17-21 discharge. |
 | 21:05 | Daily summary: kWh and dollars per tariff period, including the supply charge. |
 | 9am-4:45pm | Battery 97%+ and more than 2 kW going to the grid for 3 min: suggests charging the Tesla (with the current) or running appliances, at most hourly. |
-| Always | Main switch guard: cuts charge power when grid draw stays above 12 kW. |
+| Always | Main switch guard: cuts charge power when grid draw stays above 12 kW, and puts it back 10 minutes later once the draw is 3 kW under the limit. |
 | Tesla advice | Thu-Sun 9:50 charge window with the largest safe current; live check every 5 min from 10am to 4pm (5pm weekends) comparing the car's draw (house load minus normal house load) with the largest current that still lets the home battery be full by 5pm, saying when to lower, stop, start or raise (only on a change, at most one reminder per 30 min); 13:50 after-2pm current or stop; stop before 4pm/5pm; overnight load warning; Mon-Wed 17:15 evening advice. Advice only; the car is not controlled. |
 
 **Fail-safe.** Whenever the controller is not steering, the inverter stays in Custom mode with its own schedule.
@@ -24,6 +24,12 @@ nudged toward the current output for the next 1.5 hours. If the forecast is unav
 curve scaled to the last 20 minutes. On a hot afternoon (forecast above 26°C between 2pm and 5pm) the plan expects 400 W more house
 load per degree, up to 3 kW, for air conditioning. From 11am it keeps only the share of that allowance the house has really used over the last hour, but never less than half. The plan counts 80% of the expected spare solar, or 90% once today's forecast has matched the
 panels' real output within 10% for at least an hour. Grid buying starts when at least 1 kWh would no longer fit later, and once started it continues until that drops below 0.5 kWh, so the mode does not switch back and forth every 15 minutes. Set `{"forecast": false}` in `config.json` to turn it off.
+
+**Night reserve.** Below its 10% floor the inverter charges the battery from the grid at about 10 kW on its own,
+which costs the 32c off-peak rate and adds 10 kW to whatever the house draws. From 8am the controller works out how much
+battery energy the house needed on each of the last 3 nights (house load not covered by solar, 9pm to 8am, each minute
+capped at 3.5 kW so an overnight car charge does not count) and keeps the largest of those plus 15% above the floor at
+9pm, between `target_9pm` (25%) and `night_target_max` (50%). The log shows it as `night reserve: ...`.
 
 ## Files
 

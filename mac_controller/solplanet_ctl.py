@@ -27,6 +27,7 @@ import ssl
 import subprocess
 import sys
 import time
+import traceback
 import urllib.request
 from collections import deque
 from pathlib import Path
@@ -41,7 +42,10 @@ DEFAULTS = {
     "dongle": "",                 # dongle IP on the home network; set in config.json
     "battery_sn": "",             # battery serial (Solplanet app); set in config.json
     "battery_kwh": 50.0,
-    "target_9pm": 25,             # % left at 9pm
+    "target_9pm": 25,             # least % left at 9pm; raised when recent nights used more
+    "floor_pct": 10,              # inverter discharge floor; below it the inverter charges itself from the grid at ~10 kW
+    "night_margin": 1.15,         # keep this much more than the largest recent night used
+    "night_target_max": 50,       # never keep more than this at 9pm
     "clear_sky_peak_kw": 9.5,     # ceiling for the solar estimate
     "solar_trust": 0.8,           # count only this share of expected spare solar
     "solar_trust_good": 0.9,      # ... when today's forecast has matched real solar within forecast_good_pct
@@ -163,6 +167,53 @@ def samples_path(day: str) -> Path:
     return DATA_DIR / f"samples-{day}.json"
 
 
+def night_use_kwh(day: dt.date, nights: int = 3) -> list[float]:
+    """Battery energy the house needed on recent nights: house load not covered by solar, 9pm to 8am.
+
+    Each sample counts at most 3.5 kW so a car charging overnight does not set the reserve. Nights with
+    less than 80% of their samples are skipped.
+    """
+    out = []
+    for i in range(1, nights + 1):
+        d1 = day - dt.timedelta(days=i)
+        t1 = dt.datetime.combine(d1, dt.time(21)).timestamp()
+        t2 = t1 + 11 * 3600
+        rows = []
+        for dd in (d1, d1 + dt.timedelta(days=1)):
+            try:
+                rows += [r for r in json.loads(samples_path(dd.isoformat()).read_text()) if t1 <= r[0] < t2]
+            except Exception:  # noqa: BLE001 - missing or partly written file
+                pass
+        if len(rows) < 0.8 * 11 * 60:
+            continue
+        rows.sort()
+        kwh = 0.0
+        for a, b in zip(rows, rows[1:]):
+            h = min(b[0] - a[0], 300) / 3600
+            kwh += min(max(a[5] - a[2], 0), 3500) * h / 1000
+        out.append(kwh)
+    return out
+
+
+def night_target(state: dict, day: dt.date) -> int:
+    """% to leave at 9pm: enough for the largest of the last 3 nights (plus a margin) above the floor.
+
+    Calculated once a day so the 5-9pm export aims at one target.
+    """
+    cached = state.get("night_target", {})
+    if cached.get("day") == day.isoformat():
+        return cached["pct"]
+    nights = night_use_kwh(day)
+    pct = CFG["target_9pm"]
+    if nights:
+        need = max(nights) * CFG["night_margin"] / CFG["battery_kwh"] * 100
+        pct = int(min(max(CFG["target_9pm"], math.ceil(CFG["floor_pct"] + need)), CFG["night_target_max"]))
+        log(f"night reserve: recent nights used {', '.join(f'{n:.1f}' for n in nights)} kWh; "
+            f"keeping {pct}% at 9pm (floor {CFG['floor_pct']}%)")
+    state["night_target"] = {"day": day.isoformat(), "pct": pct}
+    return pct
+
+
 def load_samples() -> None:
     try:
         SAMPLES[:] = json.loads(samples_path(dt.date.today().isoformat()).read_text())
@@ -225,12 +276,14 @@ def update_status(d: dict, state: dict, now: dt.datetime) -> None:
     tot, r = state.get("totals", {}), CFG["rates"]
     buy = sum(tot.get(k, 0) * r[k] for k in ("shoulder", "peak", "offpeak")) / 100
     sell = sum(tot.get(k, 0) * r[k] for k in ("fit_evening", "fit_other")) / 100
+    nt = state.get("night_target", {})
     STATUS.pop("error", None)
     STATUS.update({
         "time": now.isoformat(timespec="seconds"),
         "soc": d["soc"], "pv": d["pv"], "batt": d["batt"], "grid": d["grid"], "load": d["load"],
         "mode": MODE_NAME.get(d["mode"], str(d["mode"])), "pin": d["pin"], "pout": d["pout"],
-        "target": CFG["target_9pm"], "battery_kwh": CFG["battery_kwh"],
+        "target": nt["pct"] if nt.get("day") == now.date().isoformat() else CFG["target_9pm"],
+        "battery_kwh": CFG["battery_kwh"],
         "plan_kwh": state.get("plan_kwh", 0), "import_period": import_period(now), "export_period": export_period(now),
         "totals": {k: round(v, 2) for k, v in tot.items() if isinstance(v, float)}, "partial": bool(tot.get("partial")),
         "money": {"buy": round(buy, 2), "sell": round(sell, 2), "supply": round(r["supply"] / 100, 2),
@@ -741,7 +794,7 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
         base_samples.append(round(d["load"]))
         del base_samples[:-180]
     base_w = min(max(sorted(base_samples)[len(base_samples) // 2] if len(base_samples) >= 10 else 800, 300), 2500)
-    target = CFG["target_9pm"]
+    target = night_target(state, now.date()) if m >= 8 * 60 else CFG["target_9pm"]  # after 8am last night is complete
     done = state.setdefault("done", {})
     if done.get("day") != day:
         done.clear()
@@ -752,11 +805,21 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
         state["guard_hits"] = state.get("guard_hits", 0) + 1
         if state["guard_hits"] >= 2:
             pin = int(max(d["pin"] - (d["grid"] - (CFG["grid_limit_w"] - 500)), 0) // 100 * 100)
+            if not state.get("guard_pin"):
+                state["guard_pin"] = d["pin"]
             set_powers(d, pin=pin, why="main switch guard")
+            state["guard_cut"], state["guard_t"] = pin, time.time()
             notify(f"Grid draw {d['grid'] / 1000:.1f} kW is close to the main switch limit. Charge power cut to {pin / 1000:.1f} kW.")
             state["guard_hits"] = 0
     else:
         state["guard_hits"] = 0
+    # Put the charge power back 10 minutes after a cut once the grid draw is well below the limit,
+    # unless something else has changed it since.
+    if state.get("guard_pin") and time.time() - state.get("guard_t", 0) >= 600 and d["grid"] < CFG["grid_limit_w"] - 3000:
+        if d["pin"] == state.get("guard_cut") and d["pin"] < state["guard_pin"]:
+            set_powers(d, pin=state["guard_pin"], why="grid draw back to normal")
+        for k in ("guard_pin", "guard_cut", "guard_t"):
+            state.pop(k, None)
 
     # Midday: 09:58 start, then every 15 minutes until 13:58.
     if 9 * 60 + 58 <= m < 13 * 60 + 58 and (m == 9 * 60 + 58 or m % 15 == 0 or not done.get("midday_start")):
@@ -1049,7 +1112,10 @@ def main() -> None:
             healthcheck(True, force=fails_before >= 10)
         except Exception as err:  # noqa: BLE001
             fails += 1
-            log(f"error: {type(err).__name__}: {err}")
+            ours = [f for f in traceback.extract_tb(err.__traceback__) if f.filename == __file__]
+            where = ours[-1] if ours else None
+            at = f" (in {where.name}, line {where.lineno})" if where and not isinstance(err, RuntimeError) else ""
+            log(f"error: {type(err).__name__}: {err}{at}")
             STATUS["error"] = f"{now:%H:%M} {type(err).__name__}: {err}"
             if fails == 10:
                 notify("Cannot reach the inverter for 10 minutes. The inverter keeps running its own schedule.")
