@@ -1,0 +1,71 @@
+# Mac battery controller
+
+Runs the AGL Battery Rewards plan on a Mac by talking to the Solplanet dongle directly, without Home Assistant.
+
+| Time | Action |
+|---|---|
+| 09:58, then every 15 min to 13:58 | Solar first; a charging car's load is counted until 2pm. Works out the gap that spare solar will not fill by 5pm, but buys it as late as possible: only the part that would no longer fit before 2pm (with 30 min to spare) is bought now, at the full charge rate (Custom mode with Pin); otherwise Self-consumption. While grid-charging, Pin is checked every 2 min: raised when solar would export, lowered when clouds make the grid supply well above the plan. |
+| 14:00 | Custom mode with safe default powers. Outside a slot Custom behaves like Self-consumption, so solar keeps charging. |
+| 16:30 | Export outlook notification. |
+| 16:57, then every 30 min to 20:45 | Sets Pout so the battery reaches the 9pm target: at least 25%, more when recent nights needed it (see Night reserve). |
+| 21:00 | Custom mode, Pin 4.8 kW, Pout 6 kW, schedule 10-14 charge / 17-21 discharge. |
+| 21:05 | Daily summary: kWh and dollars per tariff period, including the supply charge. |
+| 9am-4:45pm | Battery 97%+ and more than 2 kW going to the grid for 3 min: suggests charging the Tesla (with the current) or running appliances, at most hourly. |
+| Always | Main switch guard: cuts charge power when grid draw stays above 12 kW, and puts it back 10 minutes later once the draw is 3 kW under the limit. |
+| Tesla advice | Thu-Sun 9:50 charge window with the largest safe current; live check every 5 min from 10am to 4pm (5pm weekends) comparing the car's draw (house load minus normal house load, minus the likely air conditioning from the forecast temperature that hour) with the largest current that still lets the home battery be full by 5pm, saying when to lower, stop, start or raise (only on a change, at most one reminder per 30 min); 13:50 after-2pm current or stop; stop before 4pm/5pm; overnight load warning; Mon-Wed 17:15 evening advice. Advice only; the car is not controlled. |
+
+**Fail-safe.** Whenever the controller is not steering, the inverter stays in Custom mode with its own schedule.
+If the Mac sleeps or the controller stops, the inverter still charges 10am-2pm and exports 5-9pm at 6 kW
+(until its SOC minimum).
+
+**Solar estimate.** Hourly sunshine forecast from Open-Meteo (free, no account; the request carries the
+`latitude`/`longitude` from the config rounded to 2 decimals) times a PV factor learned from the panels' real output,
+nudged toward the current output for the next 1.5 hours. If the forecast is unavailable it falls back to a clear-sky
+curve scaled to the last 20 minutes. On a hot afternoon (forecast above 26°C between 2pm and 5pm) the plan expects 400 W more house
+load per degree, up to 3 kW, for air conditioning. From 11am it keeps only the share of that allowance the house has really used over the last hour, but never less than half. The plan counts 80% of the expected spare solar, or 90% once today's forecast has matched the
+panels' real output within 10% for at least an hour. Grid buying starts when at least 1 kWh would no longer fit later, and once started it continues until that drops below 0.5 kWh, so the mode does not switch back and forth every 15 minutes. Set `{"forecast": false}` in `config.json` to turn it off.
+
+**Night reserve.** Below its 10% floor the inverter charges the battery from the grid at about 10 kW on its own,
+which costs the 32c off-peak rate and adds 10 kW to whatever the house draws. From 8am the controller works out how much
+battery energy the house needed on each of the last 3 nights (house load not covered by solar, 9pm to 8am, each minute
+capped at 3.5 kW so an overnight car charge does not count) and keeps the largest of those plus 15% above the floor at
+9pm, between `target_9pm` (25%) and `night_target_max` (50%). The log shows it as `night reserve: ...`.
+
+## Files
+
+- `solplanet_ctl.py` - the controller (Python standard library only).
+- `config.json` (local, git-ignored) - must set `dongle` (IP) and `battery_sn`; also overrides for the defaults at the top of the script, for example
+  `{"target_9pm": 30}`, `{"ntfy_topic": "..."}` for phone notifications through ntfy.sh, or
+  `{"healthcheck_url": "https://hc-ping.com/..."}` for an alert when the controller stops checking in.
+- `~/Library/Application Support/solplanet-ctl/` - `controller.log`, `state.json`, launchd output.
+- `~/Library/LaunchAgents/com.solplanet.controller.plist` - starts the controller at login, restarts it if it exits,
+  and keeps the Mac awake on mains power (`caffeinate -s -i`).
+
+## Commands
+
+```sh
+python3 mac_controller/solplanet_ctl.py --status        # one reading + what the midday plan would do; writes nothing
+python3 mac_controller/solplanet_ctl.py --dry-run       # run the loop, log decisions, write nothing
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.solplanet.controller.plist   # start the service
+launchctl bootout   gui/$(id -u)/com.solplanet.controller                                 # stop the service
+tail -f ~/Library/Application\ Support/solplanet-ctl/controller.log
+```
+
+## Requirements
+
+- macOS Local Network permission for `python3` (System Settings > Privacy & Security > Local Network);
+  without it the service logs `No route to host`.
+- The Mac stays on, on mains power, with the lid open (a closed lid without an external display still sleeps).
+- Only one controller runs at a time (file lock).
+
+## Status page
+
+Read-only page at `http://127.0.0.1:8765/` (battery, power now, plan, Tesla advice, charts for today, money, recent actions).
+It listens on this Mac only and has no controls. To open it on a phone anywhere, install Tailscale on the Mac and the
+phone (same account), then publish it to your own devices only:
+
+```sh
+/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8765
+```
+
+Today's one-minute samples are kept in `~/Library/Application Support/solplanet-ctl/samples-YYYY-MM-DD.json` (7 days).
