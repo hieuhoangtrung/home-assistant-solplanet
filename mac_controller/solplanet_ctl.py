@@ -484,6 +484,19 @@ def aircon_share(base_w: float, extra: float) -> float:
     return min(max(seen / extra, 0.5), 1.0)
 
 
+def aircon_now_w(t: float, house_extra_w: float) -> float:
+    """Likely air conditioning load right now: from the forecast temperature this hour, but never more than
+    the house is drawing above its normal load."""
+    if not FORECAST.get("temp") or time.time() - FORECAST.get("fetched", 0) > 4 * 3600:
+        return 0.0
+    near = [(abs(tt - t), v) for tt, v in zip(FORECAST["temp_t"], FORECAST["temp"]) if v is not None]
+    if not near:
+        return 0.0
+    temp = min(near)[1]
+    est = min(max(temp - CFG["hot_from_c"], 0) * CFG["hot_w_per_c"], CFG["hot_max_w"])
+    return min(est, max(house_extra_w, 0))
+
+
 def afternoon_load_w(base_w: float, day: dt.date) -> float:
     """House load to expect 2-5pm: normal load plus air conditioning on a hot afternoon."""
     extra = hot_extra_w(day)
@@ -666,7 +679,9 @@ def car_advice(d: dict, pv_avg: float, load_recent: float, base_w: float, now: d
     car_end = today_ts(16, day=day) if now.weekday() < 5 else t5
     need = need_kwh(d["soc"])
     trust = solar_trust()
-    car_w_now = max(load_recent - base_w, 0)
+    # On a hot day part of the load above normal is air conditioning, not the car.
+    aircon_w = aircon_now_w(time.time(), load_recent - base_w)
+    car_w_now = max(load_recent - base_w - aircon_w, 0)
     car_w_now = car_w_now if car_w_now >= MIN_AMPS * VOLTS * 0.8 else 0.0
     if t < t2:
         h_after = max((t5 - t2) / 3600, 0)
@@ -675,7 +690,7 @@ def car_advice(d: dict, pv_avg: float, load_recent: float, base_w: float, now: d
         battery_w = min(max(need - trust * spare_after, 0) * 1000 / h_before, 10000)
         if d["soc"] >= 99:
             battery_w = 0.0
-        car_w = CFG["grid_limit_w"] - base_w - battery_w + pv_avg
+        car_w = CFG["grid_limit_w"] - base_w - aircon_w - battery_w + pv_avg
         if d["soc"] >= 99:
             reason = "The home battery is full."
         elif battery_w > 0:
