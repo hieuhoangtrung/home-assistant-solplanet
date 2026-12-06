@@ -69,9 +69,12 @@ DEFAULTS = {
     "status_bind": "127.0.0.1",   # read-only status page; publish to the phone with `tailscale serve`
     "status_port": 8765,
     "forecast": True,             # hourly Open-Meteo cloud forecast (sends latitude/longitude rounded to 2 decimals)
-    "hot_from_c": 26,             # afternoon above this: expect air conditioning on top of the normal house load
-    "hot_w_per_c": 400,           # extra afternoon load per degree above hot_from_c
-    "hot_max_w": 3000,            # cap for that extra load
+    "hot_from_c": 28,             # afternoon above this: expect air conditioning on top of the normal house load
+    "hot_w_per_c": 350,           # extra afternoon load per degree above hot_from_c; refitted daily from real load
+    "hot_max_w": 4000,            # cap for that extra load
+    "wall_connector": "",         # optional Tesla Wall Connector Gen 3 IP; its local API reports the car's real draw
+    "schedule_read_s": 600,       # re-read Pin/Pout/slots this often (and after every write)
+    "mode_read_s": 300,           # re-read the battery mode this often (and after every write)
     "pv_kw_per_sun": 11.0,        # starting guess: PV kW per 1000 W/m2 of sunshine; learned from readings
 }
 
@@ -160,7 +163,7 @@ def healthcheck(ok: bool, force: bool = False) -> None:
 # ---------------------------------------------------------------- read-only status page
 
 STATUS: dict = {"started": dt.datetime.now().isoformat(timespec="seconds")}
-SAMPLES: list = []  # today's one-minute samples: [epoch, soc, pv, batt, grid, load]
+SAMPLES: list = []  # today's one-minute samples: [epoch, soc, pv, batt, grid, load, car]
 
 
 def samples_path(day: str) -> Path:
@@ -227,7 +230,8 @@ def record_sample(d: dict, now: dt.datetime) -> None:
         for old in DATA_DIR.glob("samples-*.json"):
             if old.stem < f"samples-{(now.date() - dt.timedelta(days=7)).isoformat()}":
                 old.unlink(missing_ok=True)
-    SAMPLES.append([int(now.timestamp()), d["soc"], round(d["pv"]), round(d["batt"]), round(d["grid"]), round(d["load"])])
+    SAMPLES.append([int(now.timestamp()), d["soc"], round(d["pv"]), round(d["batt"]), round(d["grid"]), round(d["load"]),
+                    round(CAR["w"])])
     if not DRY_RUN and (now.minute % 5 == 0 or len(SAMPLES) == 1):
         tmp = samples_path(now.date().isoformat()).with_suffix(".tmp")
         tmp.write_text(json.dumps(SAMPLES, separators=(",", ":")))
@@ -294,27 +298,50 @@ def update_status(d: dict, state: dict, now: dt.datetime) -> None:
 
 # ---------------------------------------------------------------- dongle
 
+PROTO = {"pref": 0, "alt_t": 0.0}  # which dongle protocol answered last; the other is tried at most every 10 minutes
+CACHE: dict = {}  # slow-changing dongle reads: {"info": (epoch, data), "sched": (epoch, data)}
+
+
 def _request(path: str, body: dict | None = None) -> dict:
     data = json.dumps(body).encode() if body is not None else None
+    bases = ((f"https://{CFG['dongle']}", SSL_CTX), (f"http://{CFG['dongle']}:8484", None))
     last = None
-    for base, ctx in ((f"https://{CFG['dongle']}", SSL_CTX), (f"http://{CFG['dongle']}:8484", None)):
+    for i in (PROTO["pref"], 1 - PROTO["pref"]):
+        if i != PROTO["pref"]:
+            if time.time() - PROTO["alt_t"] < 600:
+                break
+            PROTO["alt_t"] = time.time()
+        base, ctx = bases[i]
         try:
             req = urllib.request.Request(f"{base}/{path}", data=data, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=20, context=ctx) as r:
+            with urllib.request.urlopen(req, timeout=15, context=ctx) as r:
                 text = r.read().decode(errors="replace").strip()
+            PROTO["pref"] = i
             return json.loads(text) if text.startswith("{") else {"raw": text}
         except Exception as err:  # noqa: BLE001
             last = err
-    raise RuntimeError(f"dongle {path}: {last}")
+    raise RuntimeError(f"dongle {path.split('?')[0]}: {last}")
+
+
+def _cached(key: str, path: str, max_age: float) -> dict:
+    t, val = CACHE.get(key, (0.0, None))
+    if val is None or time.time() - t >= max_age:
+        val = _request(path)
+        CACHE[key] = (time.time(), val)
+    return val
 
 
 def read() -> dict:
+    """One reading. Live values every call (3 requests); mode and schedule only every few minutes, to spare the dongle."""
     sn = CFG["battery_sn"]
     bat = _request(f"getdevdata.cgi?device=4&sn={sn}")
-    info = _request("getdev.cgi?device=4")
-    inv = _request("getdev.cgi?device=2")["inv"][0]
+    invs = _request("getdev.cgi?device=2").get("inv") or []
+    if not invs:  # the dongle briefly returns an empty list (seen just after midnight)
+        raise RuntimeError("dongle returned no inverter data")
+    inv = invs[0]
     meter = _request("getting.cgi", {"cmd": "get_meter_data_req"})["payload"]
-    sched = _request("getdefine.cgi")
+    info = _cached("info", "getdev.cgi?device=4", CFG["mode_read_s"])
+    sched = _cached("sched", "getdefine.cgi", CFG["schedule_read_s"])
     pac = float(inv.get("pac", 0))
     grid = float(meter["power"])  # + import, - export
     return {
@@ -369,6 +396,7 @@ def set_mode(d: dict, mode: int, why: str) -> None:
     write_verified("mode", lambda: _request("setting.cgi", body),
                    lambda: int(_request("getdev.cgi?device=4")["mod_r"]) == mode)
     d["mode"] = mode
+    CACHE["info"] = (time.time(), {**info, "mod_r": mode})
 
 
 def set_powers(d: dict, pin: int | None = None, pout: int | None = None, why: str = "") -> None:
@@ -389,6 +417,7 @@ def set_powers(d: dict, pin: int | None = None, pout: int | None = None, why: st
     write_verified("Pin/Pout", lambda: _request("setting.cgi", {"value": value, "device": 4, "action": "setdefine"}), applied)
     d["pin"], d["pout"] = pin, pout
     d["sched"] = {**d["sched"], **value}
+    CACHE["sched"] = (time.time(), d["sched"])
 
 
 def failsafe(d: dict, why: str) -> None:
@@ -462,10 +491,45 @@ def afternoon_temp(day: dt.date) -> float | None:
     return max(temps) if temps else None
 
 
+AC = {"w_per_c": None}  # air-con W per degree above hot_from_c, fitted from recent hot afternoons
+
+
+def ac_w_per_c() -> float:
+    return AC["w_per_c"] or CFG["hot_w_per_c"]
+
+
 def hot_extra_w(day: dt.date) -> float:
     """Air conditioning load to expect 2-5pm from the forecast high alone."""
     temp = afternoon_temp(day)
-    return 0.0 if temp is None else min(max(temp - CFG["hot_from_c"], 0) * CFG["hot_w_per_c"], CFG["hot_max_w"])
+    return 0.0 if temp is None else min(max(temp - CFG["hot_from_c"], 0) * ac_w_per_c(), CFG["hot_max_w"])
+
+
+def learn_aircon(state: dict, day: dt.date, base_w: float) -> None:
+    """At 5pm: compare today's 2-5pm house load (without the car) with the forecast high, and refit W per degree.
+
+    The fit goes through zero at hot_from_c and uses the last 21 days; it needs 3 days at least 2 degrees above
+    hot_from_c and is kept between 150 and 600 W per degree.
+    """
+    temp = afternoon_temp(day)
+    t2, t5 = today_ts(14, day=day), today_ts(17, day=day)
+    rows = [r for r in SAMPLES if t2 <= r[0] < t5]
+    if temp is None or len(rows) < 120:
+        return
+    house = sorted(r[5] - (r[6] if len(r) > 6 else 0) for r in rows)
+    # Normal load: the running base can already include air-con by 5pm, so take the 9-11am load if lower.
+    t9, t11 = today_ts(9, day=day), today_ts(11, day=day)
+    morning = sorted(r[5] for r in SAMPLES if t9 <= r[0] < t11 and r[5] < 2500)
+    normal = min(base_w, morning[len(morning) // 2]) if len(morning) >= 60 else base_w
+    extra = max(house[len(house) // 2] - normal, 0)
+    days = [x for x in state.get("ac_days", []) if x[0] != day.isoformat()][-20:]
+    days.append([day.isoformat(), round(temp, 1), round(extra)])
+    state["ac_days"] = days
+    hot = [(t - CFG["hot_from_c"], e) for _, t, e in days if t - CFG["hot_from_c"] >= 2]
+    if len(hot) >= 3:
+        AC["w_per_c"] = round(min(max(sum(x * e for x, e in hot) / sum(x * x for x, _ in hot), 150), 600))
+    state["ac_w_per_c"] = AC["w_per_c"]
+    log(f"air-con: 2-5pm house load {extra:.0f} W above normal at a forecast high of {temp:.0f}C; "
+        f"now expecting {ac_w_per_c():.0f} W per degree above {CFG['hot_from_c']}C ({len(hot)} hot days)")
 
 
 def aircon_share(base_w: float, extra: float) -> float:
@@ -480,21 +544,87 @@ def aircon_share(base_w: float, extra: float) -> float:
     rows = [r for r in SAMPLES if now - 3600 <= r[0] <= now]
     if len(rows) < 30:
         return 1.0
-    seen = sum(min(max(r[5] - base_w, 0), extra) for r in rows) / len(rows)
+    seen = sum(min(max(r[5] - (r[6] if len(r) > 6 else 0) - base_w, 0), extra) for r in rows) / len(rows)
     return min(max(seen / extra, 0.5), 1.0)
 
 
-def aircon_now_w(t: float, house_extra_w: float) -> float:
-    """Likely air conditioning load right now: from the forecast temperature this hour, but never more than
-    the house is drawing above its normal load."""
-    if not FORECAST.get("temp") or time.time() - FORECAST.get("fetched", 0) > 4 * 3600:
-        return 0.0
-    near = [(abs(tt - t), v) for tt, v in zip(FORECAST["temp_t"], FORECAST["temp"]) if v is not None]
-    if not near:
-        return 0.0
-    temp = min(near)[1]
-    est = min(max(temp - CFG["hot_from_c"], 0) * CFG["hot_w_per_c"], CFG["hot_max_w"])
-    return min(est, max(house_extra_w, 0))
+# ---------------------------------------------------------------- car detection
+
+CAR = {"w": 0.0, "src": "readings"}  # the car's charge power now, and where it came from
+_wc_err_t = 0.0
+
+
+def wall_connector_w() -> float | None:
+    """Car charge power from a Tesla Wall Connector Gen 3 (local API, no login), or None if not set or unreachable."""
+    global _wc_err_t
+    host = CFG.get("wall_connector")
+    if not host:
+        return None
+    try:
+        with urllib.request.urlopen(f"http://{host}/api/1/vitals", timeout=5) as r:
+            v = json.loads(r.read().decode())
+        if not v.get("contactor_closed"):
+            return 0.0
+        return float(v.get("vehicle_current_a") or 0) * float(v.get("grid_v") or VOLTS)
+    except Exception as err:  # noqa: BLE001 - fall back to the readings
+        if time.time() - _wc_err_t > 3600:
+            _wc_err_t = time.time()
+            log(f"wall connector unavailable, estimating the car from the readings: {type(err).__name__}: {err}")
+        return None
+
+
+def car_from_load(s: dict, load: float, base_w: float) -> float:
+    """Spot the car from one-minute house load.
+
+    A charger switches on in one jump of at least 2.5 kW and then holds a flat level (within 300 W for 4 minutes);
+    air conditioning ramps and wanders. Once on, a flat step of 1 kW or more for 3 minutes is a current change, and
+    losing most of the step means it stopped. After a restart mid-charge, 5 kW above normal for 10 minutes counts too.
+    """
+    h = s.setdefault("hist", [])
+    if s.get("on"):
+        lvl, w = s["level"], s["w"]
+        if load - lvl < -0.8 * w:
+            s.update(on=False, w=0.0, chg=None)
+        elif abs(load - lvl) >= 1000:
+            c = s["chg"] = (s.get("chg") or []) + [load]
+            v = c[-3:]
+            if len(v) == 3 and max(v) - min(v) < 300 and all(abs(x - lvl) >= 1000 for x in v):
+                new = sorted(v)[1]
+                s.update(w=w + new - lvl, level=new, chg=None)
+                if s["w"] < 1100:
+                    s.update(on=False, w=0.0)
+        else:
+            s["chg"] = None
+            s["level"] = 0.8 * lvl + 0.2 * load
+    elif s.get("pend"):
+        p = s["pend"]
+        p["vals"].append(load)
+        v = p["vals"][1:][-4:]  # the first minute may catch the ramp
+        if load < p["pre"] + 1100 or len(p["vals"]) > 15:
+            s["pend"] = None
+        elif len(v) == 4 and max(v) - min(v) < max(300, 0.08 * p["step"]):
+            lvl = sorted(v)[2]
+            s.update(on=True, w=lvl - p["pre"], level=lvl, pend=None, chg=None)
+    elif len(h) >= 3 and load - sorted(h[-3:])[1] >= 2500:
+        pre = sorted(h[-3:])[1]
+        s["pend"] = {"pre": pre, "step": load - pre, "vals": [load]}
+    elif len(h) >= 10 and min(h[-10:] + [load]) - base_w >= 5000:
+        lvl = sorted(h[-10:] + [load])[5]
+        s.update(on=True, w=lvl - base_w, level=lvl)
+    h.append(round(load))
+    del h[:-15]
+    return s["w"] if s.get("on") else 0.0
+
+
+def update_car(state: dict, d: dict, base_w: float) -> None:
+    det = state.setdefault("car_det", {})
+    guess = car_from_load(det, d["load"], base_w)  # keep the detector warm even when the Wall Connector answers
+    wc = wall_connector_w()
+    was = CAR["w"]
+    CAR.update(w=guess if wc is None else wc, src="readings" if wc is None else "wall connector")
+    if (was >= 1000) != (CAR["w"] >= 1000):
+        log(f"car {'charging at about ' + format(CAR['w'] / 1000, '.1f') + ' kW' if CAR['w'] >= 1000 else 'stopped'} "
+            f"(from the {CAR['src']})")
 
 
 def afternoon_load_w(base_w: float, day: dt.date) -> float:
@@ -679,10 +809,10 @@ def car_advice(d: dict, pv_avg: float, load_recent: float, base_w: float, now: d
     car_end = today_ts(16, day=day) if now.weekday() < 5 else t5
     need = need_kwh(d["soc"])
     trust = solar_trust()
-    # On a hot day part of the load above normal is air conditioning, not the car.
-    aircon_w = aircon_now_w(time.time(), load_recent - base_w)
-    car_w_now = max(load_recent - base_w - aircon_w, 0)
-    car_w_now = car_w_now if car_w_now >= MIN_AMPS * VOLTS * 0.8 else 0.0
+    # The car's own draw (Wall Connector, or a charger-shaped step in the readings); the rest is the house,
+    # including air conditioning on a hot day.
+    car_w_now = CAR["w"] if CAR["w"] >= MIN_AMPS * VOLTS * 0.8 else 0.0
+    house_w = max(load_recent - car_w_now, base_w)
     if t < t2:
         h_after = max((t5 - t2) / 3600, 0)
         spare_after = max(solar_kwh(model, t2, t5) - afternoon_load_w(base_w, day) / 1000 * h_after, 0)
@@ -690,7 +820,7 @@ def car_advice(d: dict, pv_avg: float, load_recent: float, base_w: float, now: d
         battery_w = min(max(need - trust * spare_after, 0) * 1000 / h_before, 10000)
         if d["soc"] >= 99:
             battery_w = 0.0
-        car_w = CFG["grid_limit_w"] - base_w - aircon_w - battery_w + pv_avg
+        car_w = CFG["grid_limit_w"] - house_w - battery_w + pv_avg
         if d["soc"] >= 99:
             reason = "The home battery is full."
         elif battery_w > 0:
@@ -747,7 +877,7 @@ def account(state: dict, d: dict, now: dt.datetime) -> None:
     state["last_meter"] = [d["i_total"], d["o_total"]]
 
 
-def daily_summary(state: dict, d: dict) -> None:
+def daily_summary(state: dict, d: dict, note: str = "") -> None:
     tot, r = state.get("totals", {}), CFG["rates"]
     buy = sum(tot.get(k, 0) * r[k] for k in ("shoulder", "peak", "offpeak")) / 100
     sell = sum(tot.get(k, 0) * r[k] for k in ("fit_evening", "fit_other")) / 100
@@ -756,9 +886,22 @@ def daily_summary(state: dict, d: dict) -> None:
         f"Today: bought {tot.get('shoulder', 0):.1f} kWh shoulder, {tot.get('peak', 0):.1f} peak, {tot.get('offpeak', 0):.1f} off-peak "
         f"(${buy:.2f}); sold {tot.get('fit_evening', 0):.1f} kWh 5-9pm and {tot.get('fit_other', 0):.1f} other (${sell:.2f}); "
         f"supply ${r['supply'] / 100:.2f}. Net ${net:.2f}. Battery {d['soc']:.0f}%."
-        + (" (Counted only since the controller started today.)" if tot.get("partial") else ""),
+        + (" (Counted only since the controller started today.)" if tot.get("partial") else "") + note,
         "Solar daily summary",
     )
+
+
+def summary_from_totals(state: dict, now: dt.datetime) -> None:
+    """Send the 9:05pm summary from the saved totals when the inverter cannot be read then."""
+    done, tot = state.get("done", {}), state.get("totals", {})
+    if minutes(now) < 21 * 60 + 5 or done.get("day") != now.date().isoformat() or done.get("summary"):
+        return
+    if tot.get("day") != now.date().isoformat():
+        return
+    done["summary"] = True
+    daily_summary(state, {"soc": STATUS.get("soc", 0)},
+                  f" The inverter is not answering, so this counts only until {STATUS.get('time', '?')[11:16]}.")
+    save_state(state)
 
 
 # ---------------------------------------------------------------- main loop
@@ -781,10 +924,15 @@ def follow_pin(d: dict, state: dict, now: dt.datetime) -> None:
     grid = sum(g) / 2
     rate = state["grid_rate_w"]
     top = min(CFG["batt_max_charge_w"], CFG["grid_limit_w"] - d["load"] + d["pv"])
+    # Only the battery's share of the grid draw counts against the plan: the house (car, air-con) is not
+    # something a lower charge power fixes, except near the main-switch limit.
+    batt_grid = grid - max(d["load"] - d["pv"], 0)
     if grid < -CFG["export_trigger_w"] and d["pin"] < top:
         pin, why = d["pin"] - grid + 300, "solar spike, charge it instead of exporting"
-    elif grid > rate + 2000:
-        pin, why = d["pin"] - (grid - rate - 500), "clouds, keep grid near plan"
+    elif grid > CFG["grid_limit_w"] and d["pin"] > top:
+        pin, why = top, "main switch limit"
+    elif batt_grid > rate + 2000:
+        pin, why = d["pin"] - (batt_grid - rate - 500), "clouds, keep grid near plan"
     else:
         return
     pin = int(min(max(pin, 500), top) // 100 * 100)
@@ -809,6 +957,7 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
         base_samples.append(round(d["load"]))
         del base_samples[:-180]
     base_w = min(max(sorted(base_samples)[len(base_samples) // 2] if len(base_samples) >= 10 else 800, 300), 2500)
+    update_car(state, d, base_w)
     target = night_target(state, now.date()) if m >= 8 * 60 else CFG["target_9pm"]  # after 8am last night is complete
     done = state.setdefault("done", {})
     if done.get("day") != day:
@@ -880,11 +1029,19 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
         failsafe(d, "after the charge window")
         done["afternoon"] = True
 
-    # 16:30 export outlook.
+    # 16:30 export outlook. The battery also runs the house 5-9pm, so only part of what it gives reaches the grid.
     if 16 * 60 + 30 <= m < 16 * 60 + 55 and not done.get("outlook"):
         done["outlook"] = True
-        sell = max((d["soc"] - target) * CFG["battery_kwh"] / 100, 0)
-        notify(f"Battery {d['soc']:.0f}% at {now:%-I:%M%p}. Plan: export about {sell:.0f} kWh 5-9pm at 28c, leaving {target}% at 9pm.")
+        give = max((d["soc"] - target) * CFG["battery_kwh"] / 100, 0)
+        house = min(max(load_recent - CAR["w"], base_w * 1.2) * 4 / 1000, give)
+        notify(f"Battery {d['soc']:.0f}% at {now:%-I:%M%p}. Plan: the battery gives about {give:.0f} kWh 5-9pm, leaving "
+               f"{target}% at 9pm; the house should use about {house:.0f} kWh of it and about {give - house:.0f} kWh "
+               "goes to the grid at 28c.")
+
+    # 17:00: refit the air-con allowance from today's afternoon.
+    if m >= 17 * 60 and not done.get("ac_fit"):
+        done["ac_fit"] = True
+        learn_aircon(state, now.date(), base_w)
 
     # Evening export: 16:57 start, then every 30 minutes until 20:45.
     if 16 * 60 + 57 <= m < 20 * 60 + 45 and (m % 30 == 0 or not done.get("export_start")):
@@ -1086,13 +1243,15 @@ def main() -> None:
     log(f"controller started{' (dry run)' if DRY_RUN else ''}")
     load_samples()
     start_status_server()
+    AC["w_per_c"] = state.get("ac_w_per_c")
     fails = 0
+    fail_since = 0.0
     first = True
     while True:
         now = dt.datetime.now()
         try:
             d = read()
-            fails_before, fails = fails, 0
+            fails_before, fails, fail_since = fails, 0, 0.0
             if first:
                 first = False
                 if state.get("totals", {}).get("day") != now.date().isoformat():
@@ -1124,18 +1283,25 @@ def main() -> None:
             record_sample(d, now)
             update_status(d, state, now)
             save_state(state)
-            healthcheck(True, force=fails_before >= 10)
+            healthcheck(True, force=fails_before >= 3)
         except Exception as err:  # noqa: BLE001
             fails += 1
+            fail_since = fail_since or time.time()
             ours = [f for f in traceback.extract_tb(err.__traceback__) if f.filename == __file__]
             where = ours[-1] if ours else None
             at = f" (in {where.name}, line {where.lineno})" if where and not isinstance(err, RuntimeError) else ""
             log(f"error: {type(err).__name__}: {err}{at}")
             STATUS["error"] = f"{now:%H:%M} {type(err).__name__}: {err}"
-            if fails == 10:
-                notify("Cannot reach the inverter for 10 minutes. The inverter keeps running its own schedule.")
+            if not state.get("offline_alerted") and time.time() - fail_since >= 600:
+                state["offline_alerted"] = True
+                notify("Cannot reach the inverter for more than 10 minutes. The inverter keeps running its own schedule.")
                 healthcheck(False)
-        time.sleep(max(60 - dt.datetime.now().second, 5))
+            summary_from_totals(state, now)
+        if not fails:
+            state.pop("offline_alerted", None)
+        # Back off while the dongle is not answering: 1, 2, 4, then every 8 minutes, so a struggling dongle can recover.
+        wait = 60 * min(2 ** max(fails - 1, 0), 8)
+        time.sleep(max(wait - dt.datetime.now().second, 5))
 
 
 if __name__ == "__main__":

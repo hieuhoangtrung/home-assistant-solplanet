@@ -4,15 +4,16 @@ Runs the AGL Battery Rewards plan on a Mac by talking to the Solplanet dongle di
 
 | Time | Action |
 |---|---|
-| 09:58, then every 15 min to 13:58 | Solar first; a charging car's load is counted until 2pm. Works out the gap that spare solar will not fill by 5pm, but buys it as late as possible: only the part that would no longer fit before 2pm (with 30 min to spare) is bought now, at the full charge rate (Custom mode with Pin); otherwise Self-consumption. While grid-charging, Pin is checked every 2 min: raised when solar would export, lowered when clouds make the grid supply well above the plan. |
+| 09:58, then every 15 min to 13:58 | Solar first; a charging car's load is counted until 2pm. Works out the gap that spare solar will not fill by 5pm, but buys it as late as possible: only the part that would no longer fit before 2pm (with 30 min to spare) is bought now, at the full charge rate (Custom mode with Pin); otherwise Self-consumption. While grid-charging, Pin is checked every 2 min: raised when solar would export, lowered when clouds make the battery's own share of the grid draw well above the plan. The house's own draw (car, air conditioning) does not lower it, except to stay under the main switch limit. |
 | 14:00 | Custom mode with safe default powers. Outside a slot Custom behaves like Self-consumption, so solar keeps charging. |
-| 16:30 | Export outlook notification. |
+| 16:30 | Export outlook notification: what the battery gives 5-9pm, how much of it the house should use, and the rest that reaches the grid. |
+| 17:00 | Refits the air-conditioning allowance from today's 2-5pm load (see Solar estimate). |
 | 16:57, then every 30 min to 20:45 | Sets Pout so the battery reaches the 9pm target: at least 25%, more when recent nights needed it (see Night reserve). |
 | 21:00 | Custom mode, Pin 4.8 kW, Pout 6 kW, schedule 10-14 charge / 17-21 discharge. |
-| 21:05 | Daily summary: kWh and dollars per tariff period, including the supply charge. |
+| 21:05 | Daily summary: kWh and dollars per tariff period, including the supply charge. Sent from the saved totals if the inverter is not answering then. |
 | 9am-4:45pm | Battery 97%+ and more than 2 kW going to the grid for 3 min: suggests charging the Tesla (with the current) or running appliances, at most hourly. |
 | Always | Main switch guard: cuts charge power when grid draw stays above 12 kW, and puts it back 10 minutes later once the draw is 3 kW under the limit. |
-| Tesla advice | Thu-Sun 9:50 charge window with the largest safe current; live check every 5 min from 10am to 4pm (5pm weekends) comparing the car's draw (house load minus normal house load, minus the likely air conditioning from the forecast temperature that hour) with the largest current that still lets the home battery be full by 5pm, saying when to lower, stop, start or raise (only on a change, at most one reminder per 30 min); 13:50 after-2pm current or stop; stop before 4pm/5pm; overnight load warning; Mon-Wed 17:15 evening advice. Advice only; the car is not controlled. |
+| Tesla advice | Thu-Sun 9:50 charge window with the largest safe current; live check every 5 min from 10am to 4pm (5pm weekends) comparing the car's draw (see Car detection) with the largest current that still lets the home battery be full by 5pm, saying when to lower, stop, start or raise (only on a change, at most one reminder per 30 min); 13:50 after-2pm current or stop; stop before 4pm/5pm; overnight load warning; Mon-Wed 17:15 evening advice. Advice only; the car is not controlled. |
 
 **Fail-safe.** Whenever the controller is not steering, the inverter stays in Custom mode with its own schedule.
 If the Mac sleeps or the controller stops, the inverter still charges 10am-2pm and exports 5-9pm at 6 kW
@@ -21,8 +22,8 @@ If the Mac sleeps or the controller stops, the inverter still charges 10am-2pm a
 **Solar estimate.** Hourly sunshine forecast from Open-Meteo (free, no account; the request carries the
 `latitude`/`longitude` from the config rounded to 2 decimals) times a PV factor learned from the panels' real output,
 nudged toward the current output for the next 1.5 hours. If the forecast is unavailable it falls back to a clear-sky
-curve scaled to the last 20 minutes. On a hot afternoon (forecast above 26°C between 2pm and 5pm) the plan expects 400 W more house
-load per degree, up to 3 kW, for air conditioning. From 11am it keeps only the share of that allowance the house has really used over the last hour, but never less than half. The plan counts 80% of the expected spare solar, or 90% once today's forecast has matched the
+curve scaled to the last 20 minutes. On a hot afternoon (forecast above 28°C between 2pm and 5pm) the plan expects 350 W more house
+load per degree, up to 4 kW, for air conditioning. At 5pm each day it compares the 2-5pm house load (without the car) with the forecast high and refits the W per degree from the last 21 days, once 3 days were at least 2°C above 28°C (kept between 150 and 600 W). The log shows it as `air-con: ...`. From 11am it keeps only the share of that allowance the house has really used over the last hour, but never less than half. The plan counts 80% of the expected spare solar, or 90% once today's forecast has matched the
 panels' real output within 10% for at least an hour. Grid buying starts when at least 1 kWh would no longer fit later, and once started it continues until that drops below 0.5 kWh, so the mode does not switch back and forth every 15 minutes. Set `{"forecast": false}` in `config.json` to turn it off.
 
 **Night reserve.** Below its 10% floor the inverter charges the battery from the grid at about 10 kW on its own,
@@ -30,6 +31,17 @@ which costs the 32c off-peak rate and adds 10 kW to whatever the house draws. Fr
 battery energy the house needed on each of the last 3 nights (house load not covered by solar, 9pm to 8am, each minute
 capped at 3.5 kW so an overnight car charge does not count) and keeps the largest of those plus 15% above the floor at
 9pm, between `target_9pm` (25%) and `night_target_max` (50%). The log shows it as `night reserve: ...`.
+
+**Car detection.** With `{"wall_connector": "<IP>"}` in `config.json` the controller reads the car's real charge
+current from a Tesla Wall Connector Gen 3 (`/api/1/vitals` on the home network, no login). Without it, it looks for a
+charger-shaped step in the house load: a jump of at least 2.5 kW that holds within 300 W for 4 minutes (air conditioning
+ramps and wanders). Once found, a flat 1 kW step for 3 minutes is a current change, and losing most of the step means
+the car stopped. Samples record the car's draw as a 7th column.
+
+**Dongle polling.** Each minute reads 3 values (battery, inverter, meter); the mode is re-read every 5 minutes and the
+schedule every 10, and both after every write. The protocol that answered last is used first; the other one is tried at
+most every 10 minutes. When the dongle does not answer, the controller waits 1, 2, 4, then 8 minutes between tries; the
+inverter keeps its own schedule meanwhile, and the offline alert goes out after 10 minutes.
 
 ## Files
 
