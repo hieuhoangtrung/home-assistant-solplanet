@@ -300,6 +300,7 @@ def update_status(d: dict, state: dict, now: dt.datetime) -> None:
 
 PROTO = {"pref": 0, "alt_t": 0.0}  # which dongle protocol answered last; the other is tried at most every 10 minutes
 CACHE: dict = {}  # slow-changing dongle reads: {"info": (epoch, data), "sched": (epoch, data)}
+MODE = {"expected": None, "watch": False}  # mode the controller last set; read it every minute in the control windows
 
 
 def _request(path: str, body: dict | None = None) -> dict:
@@ -340,7 +341,7 @@ def read() -> dict:
         raise RuntimeError("dongle returned no inverter data")
     inv = invs[0]
     meter = _request("getting.cgi", {"cmd": "get_meter_data_req"})["payload"]
-    info = _cached("info", "getdev.cgi?device=4", CFG["mode_read_s"])
+    info = _cached("info", "getdev.cgi?device=4", 55 if MODE["watch"] else CFG["mode_read_s"])
     sched = _cached("sched", "getdefine.cgi", CFG["schedule_read_s"])
     pac = float(inv.get("pac", 0))
     grid = float(meter["power"])  # + import, - export
@@ -383,6 +384,8 @@ def write_verified(what: str, write, check, tries: int = 3) -> None:
 
 
 def set_mode(d: dict, mode: int, why: str) -> None:
+    if not DRY_RUN:
+        MODE["expected"] = mode
     if d["mode"] == mode:
         return
     log(f"SET mode {MODE_NAME.get(d['mode'], d['mode'])} -> {MODE_NAME[mode]} ({why})")
@@ -650,19 +653,42 @@ def pv_k() -> float:
     return PV_K["k"] or CFG["pv_kw_per_sun"]
 
 
+def pv_k_from_days(state: dict) -> float | None:
+    """PV factor from daily medians: days whose factor is under 60% of the best recent day are ones where the
+    forecast missed the clouds, not weak panels, so they are left out; the median of the rest is used."""
+    vals = [k for _, k in state.get("pv_k_days", [])[-7:]]
+    today = state.get("pv_k_today", {})
+    if today.get("day") == dt.date.today().isoformat() and len(today.get("ks", [])) >= 60:
+        ks = sorted(today["ks"])
+        vals.append(ks[len(ks) // 2])
+    if not vals:
+        return None
+    good = sorted(v for v in vals if v >= 0.6 * max(vals))
+    return min(max(good[len(good) // 2], 3.0), 18.0)
+
+
 def learn_pv_k(state: dict, d: dict) -> None:
-    """Median ratio of real PV to forecast sunshine around midday (skipped when the battery is full and PV may be capped)."""
+    """Ratio of real PV to forecast sunshine around midday, kept as one median per day (skipped when the battery is
+    full and PV may be capped)."""
+    today = state.setdefault("pv_k_today", {"day": "", "ks": []})
+    day = dt.date.today().isoformat()
+    if today.get("day") != day:
+        if len(today.get("ks", [])) >= 60:
+            ks = sorted(today["ks"])
+            days = state.setdefault("pv_k_days", [])
+            days.append([today["day"], ks[len(ks) // 2]])
+            del days[:-10]
+        today.update(day=day, ks=[])
+        PV_K["k"] = pv_k_from_days(state)
     t = time.time()
     if not forecast_ok(t) or d["soc"] >= 98:
         return
     g = ghi_at(t)
     if g < 400 or d["pv"] < 500:
         return
-    ks = state.setdefault("pv_k_samples", [])
-    ks.append(round(d["pv"] / g, 2))
-    del ks[:-600]
-    if len(ks) >= 60:
-        PV_K["k"] = min(max(sorted(ks)[len(ks) // 2], 3.0), 18.0)
+    today["ks"].append(round(d["pv"] / g, 2))
+    if len(today["ks"]) % 15 == 0:
+        PV_K["k"] = pv_k_from_days(state)
 
 
 # Today's forecast accuracy: real PV energy vs forecast PV energy since 9am (one-minute samples).
@@ -964,6 +990,21 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
         done.clear()
         done["day"] = day
 
+    # Mode changed by something other than the controller (app, retailer, inverter): log it, put it back while buying
+    # from the grid, and tell the user if it keeps happening.
+    MODE["watch"] = 10 * 60 <= m < 14 * 60 or 16 * 60 + 57 <= m < 21 * 60
+    if MODE["expected"] is not None and d["mode"] != MODE["expected"]:
+        n = done["outside_mode"] = done.get("outside_mode", 0) + 1
+        log(f"mode changed outside the controller: expected {MODE_NAME.get(MODE['expected'])}, "
+            f"inverter reports {MODE_NAME.get(d['mode'], d['mode'])} (time {n} today)")
+        if n == 2:
+            notify(f"Something other than the controller switched the battery to {MODE_NAME.get(d['mode'], d['mode'])} "
+                   "twice today (the Solplanet app, the retailer, or the inverter). The controller puts it back while charging.")
+        if 10 * 60 <= m < 14 * 60 and state.get("grid_rate_w") and MODE["expected"] == CUSTOM:
+            set_mode(d, CUSTOM, "put back after an outside change")
+        else:
+            MODE["expected"] = d["mode"]
+
     # Main switch guard: always on.
     if d["grid"] > CFG["guard_trip_w"] and d["batt"] < -500:
         state["guard_hits"] = state.get("guard_hits", 0) + 1
@@ -1259,9 +1300,8 @@ def main() -> None:
                                        "fit_evening": 0.0, "fit_other": 0.0, "partial": True}
                     state.pop("last_meter", None)
                 decide_on_start(d, now)
-            if PV_K["k"] is None and len(state.get("pv_k_samples", [])) >= 60:
-                ks = state["pv_k_samples"]
-                PV_K["k"] = min(max(sorted(ks)[len(ks) // 2], 3.0), 18.0)
+            if PV_K["k"] is None:
+                PV_K["k"] = pv_k_from_days(state)
             if CFG.get("forecast") and time.time() - FORECAST.get("tried", 0) > 3600:
                 FORECAST["tried"] = time.time()
                 try:

@@ -20,7 +20,8 @@ If the Mac sleeps or the controller stops, the inverter still charges 10am-2pm a
 (until its SOC minimum).
 
 **Solar estimate.** Hourly sunshine forecast from Open-Meteo (free, no account; the request carries the
-`latitude`/`longitude` from the config rounded to 2 decimals) times a PV factor learned from the panels' real output,
+`latitude`/`longitude` from the config rounded to 2 decimals) times a PV factor learned from the panels' real output (one median per day; days under 60% of the best recent day are
+left out because the forecast missed the clouds there, and the median of the other last 7 days is used),
 nudged toward the current output for the next 1.5 hours. If the forecast is unavailable it falls back to a clear-sky
 curve scaled to the last 20 minutes. On a hot afternoon (forecast above 28°C between 2pm and 5pm) the plan expects 350 W more house
 load per degree, up to 4 kW, for air conditioning. At 5pm each day it compares the 2-5pm house load (without the car) with the forecast high and refits the W per degree from the last 21 days, once 3 days were at least 2°C above 28°C (kept between 150 and 600 W). The log shows it as `air-con: ...`. From 11am it keeps only the share of that allowance the house has really used over the last hour, but never less than half. The plan counts 80% of the expected spare solar, or 90% once today's forecast has matched the
@@ -41,7 +42,10 @@ the car stopped. Samples record the car's draw as a 7th column.
 **Dongle polling.** Each minute reads 3 values (battery, inverter, meter); the mode is re-read every 5 minutes and the
 schedule every 10, and both after every write. The protocol that answered last is used first; the other one is tried at
 most every 10 minutes. When the dongle does not answer, the controller waits 1, 2, 4, then 8 minutes between tries; the
-inverter keeps its own schedule meanwhile, and the offline alert goes out after 10 minutes.
+inverter keeps its own schedule meanwhile, and the offline alert goes out after 10 minutes. During the control windows
+(10am-2pm, 4:57-9pm) the mode is read every minute. If something other than the controller changes it (the Solplanet
+app, the retailer, the inverter), the log shows `mode changed outside the controller`; while buying from the grid the
+controller puts Custom back, and a notification goes out the second time it happens in a day.
 
 ## Files
 
