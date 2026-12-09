@@ -15,6 +15,7 @@ Usage:
   solplanet_ctl.py            run forever (launchd)
   solplanet_ctl.py --dry-run  run forever, log decisions, write nothing
   solplanet_ctl.py --status   print one reading and the decision for now, write nothing
+  solplanet_ctl.py --pair     copy the phone app's pairing link to the clipboard (needs cloud_url and cloud_app_token)
 """
 
 from __future__ import annotations
@@ -23,9 +24,11 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.request
@@ -68,6 +71,9 @@ DEFAULTS = {
     "healthcheck_every_s": 300,
     "status_bind": "127.0.0.1",   # read-only status page; publish to the phone with `tailscale serve`
     "status_port": 8765,
+    "cloud_url": "",              # optional Cloudflare Worker (cloud/): readings, events and notifications go there each minute
+    "cloud_token": "",            # device token for cloud_url (set by cloud/scripts/setup.mjs)
+    "cloud_app_token": "",        # the phone app's pairing code, used only by --pair
     "forecast": True,             # hourly Open-Meteo cloud forecast (sends latitude/longitude rounded to 2 decimals)
     "hot_from_c": 28,             # afternoon above this: expect air conditioning on top of the normal house load
     "hot_w_per_c": 350,           # extra afternoon load per degree above hot_from_c; refitted daily from real load
@@ -132,6 +138,8 @@ def notify(msg: str, title: str = "Solar battery") -> None:
         subprocess.run(["osascript", "-e", script], timeout=10, capture_output=True)
     except Exception as err:  # noqa: BLE001
         log(f"mac notification failed: {err}")
+    if CFG.get("cloud_url") and CFG.get("cloud_token"):
+        threading.Thread(target=_cloud_notify, args=(title, msg), daemon=True).start()
     topic = CFG.get("ntfy_topic")
     if topic:
         try:
@@ -139,6 +147,139 @@ def notify(msg: str, title: str = "Solar battery") -> None:
             urllib.request.urlopen(req, timeout=10).read()
         except Exception as err:  # noqa: BLE001
             log(f"ntfy failed: {err}")
+
+
+# ---------------------------------------------------------------- cloud sync (optional, outbound only)
+
+CLOUD = {"busy": False, "synced": 0, "err_t": 0.0, "log_pos": 0, "pending": [], "after": None}
+SUMMARY_RE = re.compile(r"NOTIFY Today: bought ([\d.]+) kWh shoulder, ([\d.]+) peak, ([\d.]+) off-peak \(\$([\d.]+)\); "
+                        r"sold ([\d.]+) kWh 5-9pm and ([\d.]+) other \(\$([\d.]+)\); supply \$([\d.]+)\. Net \$(-?[\d.]+)\. "
+                        r"Battery (\d+)%")
+
+
+def _new_log_events(state: dict) -> None:
+    """Queue controller log lines worth showing (notifications, setting changes, errors) not yet sent.
+
+    Reads only what was appended since the last call; on first use it starts 7 days back.
+    """
+    after = CLOUD["after"] = CLOUD["after"] or state.get("cloud_events") or \
+        f"{dt.datetime.now() - dt.timedelta(days=7):%Y-%m-%d %H:%M:%S}"
+    try:
+        size = LOG_PATH.stat().st_size
+        if size < CLOUD["log_pos"]:  # log was replaced
+            CLOUD["log_pos"] = 0
+        with LOG_PATH.open("rb") as f:
+            f.seek(CLOUD["log_pos"])
+            chunk = f.read()
+    except OSError:
+        return
+    end = chunk.rfind(b"\n") + 1  # leave a half-written last line for next time
+    CLOUD["log_pos"] += end
+    for line in chunk[:end].decode(errors="replace").splitlines():
+        if line[:19] > after and line[20:].startswith(("NOTIFY", "SET", "error")):
+            CLOUD["pending"].append(_redact(line))
+
+
+def _redact(line: str) -> str:
+    """Keep the battery serial and dongle address on the Mac (older error lines contain them)."""
+    line = re.sub(r"sn=[A-Za-z0-9]+", "sn=…", line)
+    for secret in (CFG["battery_sn"], CFG["dongle"]):
+        if secret:
+            line = line.replace(secret, "…")
+    return line
+
+
+def _summary_days(lines: list[str]) -> list[dict]:
+    """Daily totals from the 9:05pm summary lines, so the history table has days from before the cloud existed."""
+    out = []
+    for line in lines:
+        m = SUMMARY_RE.search(line)
+        if m:
+            v = [float(x) for x in m.groups()]
+            out.append({"day": line[:10], "soc": v[9], "partial": "Counted only" in line or "not answering" in line,
+                        "totals": dict(zip(("shoulder", "peak", "offpeak"), v[0:3]), fit_evening=v[4], fit_other=v[5]),
+                        "money": {"buy": v[3], "sell": v[6], "supply": v[7], "net": v[8]}})
+    return out
+
+
+def _cloud_post(path: str, payload: dict, timeout: int = 30) -> dict:
+    req = urllib.request.Request(
+        CFG["cloud_url"].rstrip("/") + path, data=json.dumps(payload, separators=(",", ":")).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {CFG['cloud_token']}",
+                 "User-Agent": "solar-battery-controller"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+def _cloud_error(what: str, err: Exception) -> None:
+    if time.time() - CLOUD["err_t"] > 3600:  # at most hourly, so an outage does not flood the log
+        CLOUD["err_t"] = time.time()
+        log(f"cloud {what} failed: {type(err).__name__}: {err}")
+
+
+def _cloud_notify(title: str, msg: str) -> None:
+    try:
+        _cloud_post("/api/notify", {"title": title, "body": msg})
+    except Exception as err:  # noqa: BLE001 - phone push must never stop battery control
+        _cloud_error("notification", err)
+
+
+def cloud_sync(state: dict) -> None:
+    """Send new readings, recent events and the status to the cloud in the background (at most one request running).
+
+    Readings since the last confirmed sync are sent in batches of 2000, so after an outage (or on first use) the
+    saved days catch up over a few minutes.
+    """
+    if not CFG.get("cloud_url") or not CFG.get("cloud_token") or DRY_RUN or CLOUD["busy"]:
+        return
+    if state.get("cloud_target") != CFG["cloud_url"]:  # a new cloud (e.g. local test -> deployed) starts from scratch
+        state["cloud_target"] = CFG["cloud_url"]
+        for k in ("cloud_synced", "cloud_events"):
+            state.pop(k, None)
+        CLOUD.update(synced=0, log_pos=0, pending=[], after=None)
+    synced = CLOUD["synced"] or state.get("cloud_synced", 0)
+    rows = [r for r in SAMPLES if r[0] > synced]
+    if not SAMPLES or synced < SAMPLES[0][0] - 120:  # earlier days are in the saved files
+        older: list = []
+        for f in sorted(DATA_DIR.glob("samples-*.json")):
+            try:
+                older += [r for r in json.loads(f.read_text()) if r[0] > synced]
+            except Exception:  # noqa: BLE001 - partly written file
+                pass
+        rows = sorted({r[0]: r for r in older + rows}.values())
+    batch = rows[:2000]
+    _new_log_events(state)
+    events = CLOUD["pending"][:200]
+    payload = {"status": dict(STATUS), "samples": batch, "events": events, "days": _summary_days(events)}
+    CLOUD["busy"] = True
+
+    def run() -> None:
+        try:
+            _cloud_post("/api/ingest", payload)
+            if batch:
+                CLOUD["synced"] = batch[-1][0]
+            if events:
+                del CLOUD["pending"][:len(events)]
+                CLOUD["after"] = events[-1][:19]
+        except Exception as err:  # noqa: BLE001
+            _cloud_error("sync", err)
+        finally:
+            CLOUD["busy"] = False
+
+    threading.Thread(target=run, daemon=True).start()
+    if CLOUD["synced"]:
+        state["cloud_synced"] = CLOUD["synced"]
+    if CLOUD["after"] and not CLOUD["pending"]:
+        state["cloud_events"] = CLOUD["after"]
+
+
+def pair_link() -> None:
+    if not CFG.get("cloud_url") or not CFG.get("cloud_app_token"):
+        sys.exit("Set up the cloud first: node cloud/scripts/setup.mjs --deploy")
+    link = f"{CFG['cloud_url'].rstrip('/')}/#pair={CFG['cloud_app_token']}"
+    subprocess.run(["pbcopy"], input=link.encode(), check=True)
+    print("Pairing link copied to the clipboard. Paste it into Safari on the phone (Universal Clipboard) or send it to "
+          "yourself, open it, then Share > Add to Home Screen. If the installed app asks to connect, paste the link there.")
 
 
 _last_ping = 0.0
@@ -239,7 +380,6 @@ def record_sample(d: dict, now: dt.datetime) -> None:
 
 
 def start_status_server() -> None:
-    import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     page = HERE / "status.html"
@@ -1256,6 +1396,9 @@ def decide_on_start(d: dict, now: dt.datetime) -> None:
 def main() -> None:
     state = load_state()
     hist: deque = deque(maxlen=20)  # 20 one-minute samples
+    if "--pair" in sys.argv:
+        pair_link()
+        return
     if "--status" in sys.argv:
         d = read()
         print(json.dumps({k: v for k, v in d.items() if k not in ("info", "sched")}, indent=1))
@@ -1322,6 +1465,7 @@ def main() -> None:
             state["last_ok"] = now.isoformat(timespec="seconds")
             record_sample(d, now)
             update_status(d, state, now)
+            cloud_sync(state)
             save_state(state)
             healthcheck(True, force=fails_before >= 3)
         except Exception as err:  # noqa: BLE001

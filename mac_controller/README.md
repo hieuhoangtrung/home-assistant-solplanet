@@ -53,6 +53,8 @@ controller puts Custom back, and a notification goes out the second time it happ
 - `config.json` (local, git-ignored) - must set `dongle` (IP) and `battery_sn`; also overrides for the defaults at the top of the script, for example
   `{"target_9pm": 30}`, `{"ntfy_topic": "..."}` for phone notifications through ntfy.sh, or
   `{"healthcheck_url": "https://hc-ping.com/..."}` for an alert when the controller stops checking in.
+  `cloud_url`, `cloud_token` and `cloud_app_token` are written by `cloud/scripts/setup.mjs`: the controller then sends
+  readings, events and notifications to the Cloudflare Worker each minute in the background (see `cloud/README.md`).
 - `~/Library/Application Support/solplanet-ctl/` - `controller.log`, `state.json`, launchd output.
 - `~/Library/LaunchAgents/com.solplanet.controller.plist` - starts the controller at login, restarts it if it exits,
   and keeps the Mac awake on mains power (`caffeinate -s -i`).
@@ -62,6 +64,7 @@ controller puts Custom back, and a notification goes out the second time it happ
 ```sh
 python3 mac_controller/solplanet_ctl.py --status        # one reading + what the midday plan would do; writes nothing
 python3 mac_controller/solplanet_ctl.py --dry-run       # run the loop, log decisions, write nothing
+python3 mac_controller/solplanet_ctl.py --pair          # copy the phone app's pairing link to the clipboard
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.solplanet.controller.plist   # start the service
 launchctl bootout   gui/$(id -u)/com.solplanet.controller                                 # stop the service
 tail -f ~/Library/Application\ Support/solplanet-ctl/controller.log

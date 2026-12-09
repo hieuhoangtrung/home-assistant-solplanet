@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Solar">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#f4f4f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111110" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<title>Solar Battery</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f4f4f2; --surface: #fcfcfb; --line: #e3e2de; --grid: #ecebe7;
+  --text: #0b0b0b; --text-2: #52514e; --muted: #77766f;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100;
+  --good: #0a7a32; --warn: #a15c00; --bad: #c0322f;
+  --bar: #2a78d6; --bar-bg: #e6e5e0;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #111110; --surface: #1a1a19; --line: #2e2e2b; --grid: #262624;
+    --text: #f0efec; --text-2: #c3c2b7; --muted: #94938a;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+    --good: #3fbf6a; --warn: #e0a030; --bad: #ef6b68;
+    --bar: #3987e5; --bar-bg: #2e2e2b;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #111110; --surface: #1a1a19; --line: #2e2e2b; --grid: #262624;
+  --text: #f0efec; --text-2: #c3c2b7; --muted: #94938a;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
+  --good: #3fbf6a; --warn: #e0a030; --bad: #ef6b68;
+  --bar: #3987e5; --bar-bg: #2e2e2b;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+main { max-width: 760px; margin: 0 auto; padding: 12px 16px calc(24px + env(safe-area-inset-bottom)); }
+header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 6px 0 10px; }
+h1 { font-size: 20px; margin: 0; font-weight: 650; }
+h2 { font-size: 13px; margin: 0 0 8px; font-weight: 600; color: var(--text-2); text-transform: uppercase; letter-spacing: .04em; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+.badge { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
+.ok .dot { background: var(--good); } .stale .dot { background: var(--warn); } .down .dot { background: var(--bad); }
+.hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
+.big { font-size: 48px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+.big small { font-size: 22px; font-weight: 600; color: var(--text-2); }
+.sub { color: var(--text-2); font-size: 14px; }
+.meter { position: relative; height: 10px; background: var(--bar-bg); border-radius: 5px; margin: 14px 0 6px; }
+.meter > i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--bar); border-radius: 5px; }
+.meter > b { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--text); }
+.meter-lbl { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+.tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.tile { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+.tile .k { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); }
+.tile .v { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.tile .d { font-size: 13px; color: var(--text-2); }
+.rows { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; font-size: 14px; }
+.rows .r { text-align: right; font-variant-numeric: tabular-nums; }
+.rows .tot { font-weight: 650; border-top: 1px solid var(--line); padding-top: 6px; }
+.note { font-size: 12px; color: var(--muted); margin-top: 8px; }
+.advice { font-size: 15px; }
+.err { border-color: var(--bad); }
+.err .k { color: var(--bad); font-weight: 600; }
+.chart { position: relative; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart text { fill: var(--muted); font-size: 11px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--text-2); margin: 0 0 6px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend .sw { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+.tip {
+  position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 8px; font-size: 12px; color: var(--text); box-shadow: 0 4px 14px rgba(0,0,0,.12);
+  white-space: nowrap; display: none; z-index: 2;
+}
+.tip .t { color: var(--text-2); margin-bottom: 2px; }
+.tip .row { display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+details summary { cursor: pointer; color: var(--text-2); font-size: 14px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; margin-top: 8px; }
+th, td { text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--text-2); font-weight: 600; }
+.events { list-style: none; margin: 0; padding: 0; font-size: 13px; }
+.events li { padding: 6px 0; border-bottom: 1px solid var(--line); color: var(--text-2); }
+.events li:last-child { border-bottom: 0; }
+.events time { color: var(--muted); margin-right: 6px; font-variant-numeric: tabular-nums; }
+@media (min-width: 620px) { .tiles { grid-template-columns: repeat(4, 1fr); } }
+.navday { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.navday h2 { margin: 0; }
+.navday .btns { display: flex; gap: 6px; align-items: center; }
+button {
+  font: inherit; font-size: 14px; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 10px; padding: 6px 12px; min-height: 36px; cursor: pointer;
+}
+button.primary { background: var(--s1); border-color: var(--s1); color: #fff; }
+button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+.daylbl { font-size: 14px; color: var(--text-2); min-width: 92px; text-align: center; font-variant-numeric: tabular-nums; }
+input[type=password] {
+  font: inherit; width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg); color: var(--text); margin: 8px 0;
+}
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.scroll { overflow-x: auto; }
+td.neg { color: var(--good); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Solar battery</h1>
+    <span id="health" class="badge"><span class="dot"></span><span id="healthText">Loading…</span></span>
+  </header>
+
+  <section class="card" id="pairCard" hidden>
+    <h2>Connect this device</h2>
+    <div class="sub">Open the pairing link from the Mac (<code>python3 mac_controller/solplanet_ctl.py --pair</code> copies it), or paste the pairing link or code here.</div>
+    <form id="pairForm"><input type="password" id="pairCode" autocomplete="off" aria-label="Pairing link or code" placeholder="Pairing link or code"><button class="primary" type="submit">Connect</button></form>
+    <div class="note" id="pairNote"></div>
+  </section>
+
+  <div id="errorCard" class="card err" hidden><div class="k">Inverter not responding</div><div id="errorText" class="sub"></div></div>
+
+  <section class="card" aria-label="Battery">
+    <div class="hero">
+      <div>
+        <div class="big"><span id="soc">–</span><small>%</small></div>
+        <div class="sub" id="socSub">–</div>
+      </div>
+      <div class="sub" style="text-align:right" id="modeSub">–</div>
+    </div>
+    <div class="meter" aria-hidden="true"><i id="socBar" style="width:0"></i><b id="targetMark" style="left:25%"></b></div>
+    <div class="meter-lbl"><span>0%</span><span id="targetLbl">9pm target 25%</span><span>100%</span></div>
+  </section>
+
+  <section class="tiles" aria-label="Power now" style="margin-bottom:12px">
+    <div class="tile"><div class="k"><span class="dot" style="background:var(--s1)"></span>Solar</div><div class="v" id="pv">–</div><div class="d">&nbsp;</div></div>
+    <div class="tile"><div class="k"><span class="dot" style="background:var(--s2)"></span>House</div><div class="v" id="load">–</div><div class="d">&nbsp;</div></div>
+    <div class="tile"><div class="k"><span class="dot" style="background:var(--s3)"></span>Battery</div><div class="v" id="batt">–</div><div class="d" id="battD">–</div></div>
+    <div class="tile"><div class="k"><span class="dot" style="background:var(--s4)"></span>Grid</div><div class="v" id="grid">–</div><div class="d" id="gridD">–</div></div>
+  </section>
+
+  <section class="card" id="carCard" hidden>
+    <h2>Tesla</h2>
+    <div class="advice" id="carText"></div>
+  </section>
+
+  <section class="card">
+    <h2>Plan now</h2>
+    <div class="rows" id="plan"></div>
+  </section>
+
+  <section class="card">
+    <div class="navday">
+      <h2 id="socTitle">Battery today</h2>
+      <div class="btns"><button type="button" id="prevDay" aria-label="Previous day">‹</button><span class="daylbl" id="dayLbl">Today</span><button type="button" id="nextDay" aria-label="Next day" disabled>›</button></div>
+    </div>
+    <div class="chart" id="socChart"></div>
+  </section>
+
+  <section class="card">
+    <h2 id="powerTitle">Power today</h2>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--s1)"></i>Solar</span>
+      <span><i class="sw" style="background:var(--s2)"></i>House</span>
+      <span><i class="sw" style="background:var(--s3)"></i>Battery (+ discharging)</span>
+      <span><i class="sw" style="background:var(--s4)"></i>Grid (+ buying)</span>
+    </div>
+    <div class="chart" id="powerChart"></div>
+    <details style="margin-top:10px">
+      <summary>Hourly table</summary>
+      <table id="hourTable"></table>
+    </details>
+  </section>
+
+  <section class="card">
+    <h2>Money today</h2>
+    <div class="rows" id="money"></div>
+    <div class="note" id="moneyNote"></div>
+  </section>
+
+  <section class="card">
+    <h2>Last 14 days</h2>
+    <div class="scroll"><table id="daysTable"></table></div>
+    <div class="note">Net bill per day: grid cost minus feed-in credit plus the supply charge. Negative is a credit.</div>
+  </section>
+
+  <section class="card" id="pushCard">
+    <h2>Notifications</h2>
+    <div class="sub" id="pushText">Checking…</div>
+    <div class="actions"><button type="button" class="primary" id="pushOn" hidden>Turn on notifications</button><button type="button" id="pushTest" hidden>Send a test</button><button type="button" id="pushOff" hidden>Turn off</button></div>
+  </section>
+
+  <section class="card">
+    <h2>Recent activity</h2>
+    <ul class="events" id="events"></ul>
+  </section>
+</main>
+<script src="app.js" defer></script>
+</body>
+</html>
