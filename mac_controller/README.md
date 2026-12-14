@@ -55,6 +55,8 @@ controller puts Custom back, and a notification goes out the second time it happ
   `{"healthcheck_url": "https://hc-ping.com/..."}` for an alert when the controller stops checking in.
   `cloud_url`, `cloud_token` and `cloud_app_token` are written by `cloud/scripts/setup.mjs`: the controller then sends
   readings, events and notifications to the Cloudflare Worker each minute in the background (see `cloud/README.md`).
+  The reply carries any plan controls set in the phone app for today (no grid buying, the 9pm target, hands off);
+  the controller checks their limits again before using them. `"app_controls": false` ignores them.
 - `~/Library/Application Support/solplanet-ctl/` - `controller.log`, `state.json`, launchd output.
 - `~/Library/LaunchAgents/com.solplanet.controller.plist` - starts the controller at login, restarts it if it exits,
   and keeps the Mac awake on mains power (`caffeinate -s -i`).

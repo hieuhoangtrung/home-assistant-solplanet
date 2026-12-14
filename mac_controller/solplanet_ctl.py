@@ -74,6 +74,7 @@ DEFAULTS = {
     "cloud_url": "",              # optional Cloudflare Worker (cloud/): readings, events and notifications go there each minute
     "cloud_token": "",            # device token for cloud_url (set by cloud/scripts/setup.mjs)
     "cloud_app_token": "",        # the phone app's pairing code, used only by --pair
+    "app_controls": True,         # follow today's plan controls from the phone app (no grid buying, 9pm target, hands off)
     "forecast": True,             # hourly Open-Meteo cloud forecast (sends latitude/longitude rounded to 2 decimals)
     "hot_from_c": 28,             # afternoon above this: expect air conditioning on top of the normal house load
     "hot_w_per_c": 350,           # extra afternoon load per degree above hot_from_c; refitted daily from real load
@@ -255,7 +256,8 @@ def cloud_sync(state: dict) -> None:
 
     def run() -> None:
         try:
-            _cloud_post("/api/ingest", payload)
+            resp = _cloud_post("/api/ingest", payload)
+            CLOUD["controls"] = resp.get("controls")
             if batch:
                 CLOUD["synced"] = batch[-1][0]
             if events:
@@ -283,6 +285,64 @@ def pair_link() -> None:
 
 
 _last_ping = 0.0
+
+
+# ---------------------------------------------------------------- plan controls from the phone app
+
+def _hhmm(minute: int) -> str:
+    return dt.time(minute // 60, minute % 60).strftime("%-I:%M%p").lower()
+
+
+def valid_controls(raw, now: dt.datetime) -> dict:
+    """Today's controls, bounded here again: the cloud and the app are not trusted to keep within limits."""
+    if not isinstance(raw, dict) or raw.get("day") != now.date().isoformat():
+        return {}
+    c: dict = {"rev": raw.get("rev")}
+    if raw.get("skip_buy") is True:
+        c["skip_buy"] = True
+    t = raw.get("target")
+    if isinstance(t, int) and not isinstance(t, bool) and CFG["floor_pct"] + 5 <= t <= 90:
+        c["target"] = t
+    m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", str(raw.get("hold_until") or ""))
+    if m:
+        c["hold_until"] = int(m[1]) * 60 + int(m[2])
+        c["held"] = minutes(now) < c["hold_until"]
+    return c
+
+
+def describe_controls(c: dict) -> str:
+    parts = []
+    if c.get("skip_buy"):
+        parts.append("no grid buying")
+    if c.get("target"):
+        parts.append(f"{c['target']}% at 9pm")
+    if c.get("held"):
+        parts.append(f"hands off until {_hhmm(c['hold_until'])}")
+    return ", ".join(parts) or "automatic"
+
+
+def controls_today(state: dict, now: dt.datetime) -> tuple[dict, bool]:
+    """Pick up controls from the last cloud sync; return today's controls and whether the plan should run again now."""
+    changed = False
+    if "controls" in CLOUD:
+        new = CLOUD.pop("controls") if CFG.get("app_controls", True) else None
+        if (new or {}).get("rev") != (state.get("controls") or {}).get("rev"):
+            state["controls"] = new
+            c = valid_controls(new, now)
+            if new and not c:
+                log(f"ignored phone app controls for {new.get('day')!r} (not today)")
+            elif new:
+                notify(f"Plan changed from the phone app for today: {describe_controls(c)}.")
+                changed = True
+    c = valid_controls(state.get("controls"), now)
+    held = bool(c.get("held"))
+    if state.get("held") and not held:  # hands-off time is over: plan again straight away
+        log("hands-off time from the phone app is over; back to the plan")
+        changed = True
+    state["held"] = held
+    state["ctl_now"] = {k: v for k, v in c.items() if k != "hold_until"} | (
+        {"hold_until": f"{c['hold_until'] // 60:02d}:{c['hold_until'] % 60:02d}"} if "hold_until" in c else {})
+    return c, changed
 
 
 def healthcheck(ok: bool, force: bool = False) -> None:
@@ -432,8 +492,10 @@ def update_status(d: dict, state: dict, now: dt.datetime) -> None:
         "totals": {k: round(v, 2) for k, v in tot.items() if isinstance(v, float)}, "partial": bool(tot.get("partial")),
         "money": {"buy": round(buy, 2), "sell": round(sell, 2), "supply": round(r["supply"] / 100, 2),
                   "net": round(buy - sell + r["supply"] / 100, 2)},
-        "car": state.get("car_advice_now"), "dry_run": DRY_RUN,
+        "car": state.get("car_advice_now"), "dry_run": DRY_RUN, "controls": state.get("ctl_now") or {},
     })
+    if (state.get("ctl_now") or {}).get("target"):
+        STATUS["target"] = state["ctl_now"]["target"]
 
 
 # ---------------------------------------------------------------- dongle
@@ -1129,11 +1191,19 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
     if done.get("day") != day:
         done.clear()
         done["day"] = day
+    ctl, ctl_changed = controls_today(state, now)
+    target = ctl.get("target", target)
+    held = bool(ctl.get("held"))  # hands off: change nothing except the main switch guard
+    if ctl_changed:  # run the midday or export plan at once with the new controls
+        done.pop("midday_start", None)
+        done.pop("export_start", None)
 
     # Mode changed by something other than the controller (app, retailer, inverter): log it, put it back while buying
     # from the grid, and tell the user if it keeps happening.
     MODE["watch"] = 10 * 60 <= m < 14 * 60 or 16 * 60 + 57 <= m < 21 * 60
-    if MODE["expected"] is not None and d["mode"] != MODE["expected"]:
+    if MODE["expected"] is not None and d["mode"] != MODE["expected"] and held:
+        MODE["expected"] = d["mode"]
+    elif MODE["expected"] is not None and d["mode"] != MODE["expected"]:
         n = done["outside_mode"] = done.get("outside_mode", 0) + 1
         log(f"mode changed outside the controller: expected {MODE_NAME.get(MODE['expected'])}, "
             f"inverter reports {MODE_NAME.get(d['mode'], d['mode'])} (time {n} today)")
@@ -1167,10 +1237,12 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
             state.pop(k, None)
 
     # Midday: 09:58 start, then every 15 minutes until 13:58.
-    if 9 * 60 + 58 <= m < 13 * 60 + 58 and (m == 9 * 60 + 58 or m % 15 == 0 or not done.get("midday_start")):
+    if not held and 9 * 60 + 58 <= m < 13 * 60 + 58 and (m == 9 * 60 + 58 or m % 15 == 0 or not done.get("midday_start")):
         start = not done.get("midday_start")
         done["midday_start"] = True
         p = midday_plan(d, pv_avg, load_avg, start, d["mode"], base_w)
+        if ctl.get("skip_buy"):
+            p.update(use_grid=False, deferred=False)
         summary = (f"Battery {d['soc']:.0f}%, needs {p['need_kwh']:.0f} kWh to be full. "
                    f"Spare solar expected by 5pm: about {p['spare_kwh']:.0f} kWh.")
         err = forecast_error_pct()
@@ -1191,7 +1263,9 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
         else:
             was = d["mode"]
             set_mode(d, SELF_CONSUMPTION, "solar only")
-            if p["deferred"]:
+            if ctl.get("skip_buy"):
+                text = "Grid buying is off today (set in the phone app), so solar only."
+            elif p["deferred"]:
                 text = (f"Solar only for now. It may still need about {p['grid_kwh']:.0f} kWh from the grid; "
                         "I will buy it later only if the sun does not cover it.")
             else:
@@ -1202,11 +1276,11 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
 
     # Between plan runs while grid-charging: make Pin follow solar so a sunny spell charges the battery
     # instead of exporting at 3c, and ease off when clouds make the grid supply more than planned.
-    if 10 * 60 <= m < 14 * 60 and d["mode"] == CUSTOM and state.get("grid_rate_w"):
+    if not held and 10 * 60 <= m < 14 * 60 and d["mode"] == CUSTOM and state.get("grid_rate_w"):
         follow_pin(d, state, now)
 
     # 14:00: back to Custom (behaves like self-consumption outside a slot) so a stop later still exports.
-    if 14 * 60 <= m < 16 * 60 + 55 and not done.get("afternoon"):
+    if not held and 14 * 60 <= m < 16 * 60 + 55 and not done.get("afternoon"):
         failsafe(d, "after the charge window")
         done["afternoon"] = True
 
@@ -1225,7 +1299,7 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
         learn_aircon(state, now.date(), base_w)
 
     # Evening export: 16:57 start, then every 30 minutes until 20:45.
-    if 16 * 60 + 57 <= m < 20 * 60 + 45 and (m % 30 == 0 or not done.get("export_start")):
+    if not held and 16 * 60 + 57 <= m < 20 * 60 + 45 and (m % 30 == 0 or not done.get("export_start")):
         first = not done.get("export_start")
         done["export_start"] = True
         start_t = max(now, now.replace(hour=17, minute=0, second=0, microsecond=0))
@@ -1244,7 +1318,7 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
                 notify(f"Export starting: battery {d['soc']:.0f}%, discharge power {pout / 1000:.1f} kW to reach {target}% at 9pm.")
 
     # 21:00: safe defaults for overnight and for tomorrow if nobody is steering.
-    if m >= 21 * 60 and not done.get("night"):
+    if not held and m >= 21 * 60 and not done.get("night"):
         failsafe(d, "end of export window")
         done["night"] = True
 
@@ -1386,10 +1460,12 @@ def tesla_step(d: dict, state: dict, now: dt.datetime, pv_avg: float, load_avg: 
                    "Tesla")
 
 
-def decide_on_start(d: dict, now: dt.datetime) -> None:
-    """Put the inverter in the safe state unless a control window will steer it within a minute."""
+def decide_on_start(d: dict, state: dict, now: dt.datetime) -> None:
+    """Put the inverter in the safe state unless a control window will steer it within a minute (or hands off is on)."""
     m = minutes(now)
-    if not (9 * 60 + 58 <= m < 13 * 60 + 58 or 16 * 60 + 57 <= m < 20 * 60 + 45):
+    if valid_controls(state.get("controls"), now).get("held"):
+        log("controller start: hands off (set in the phone app), leaving the inverter as it is")
+    elif not (9 * 60 + 58 <= m < 13 * 60 + 58 or 16 * 60 + 57 <= m < 20 * 60 + 45):
         failsafe(d, "controller start")
 
 
@@ -1442,7 +1518,7 @@ def main() -> None:
                     state["totals"] = {"day": now.date().isoformat(), "shoulder": 0.0, "peak": 0.0, "offpeak": 0.0,
                                        "fit_evening": 0.0, "fit_other": 0.0, "partial": True}
                     state.pop("last_meter", None)
-                decide_on_start(d, now)
+                decide_on_start(d, state, now)
             if PV_K["k"] is None:
                 PV_K["k"] = pv_k_from_days(state)
             if CFG.get("forecast") and time.time() - FORECAST.get("tried", 0) > 3600:

@@ -1,5 +1,6 @@
 // Solar battery cloud: stores what the Mac controller sends and serves it to the installed app.
-// The Worker never talks to the inverter; the Mac controller stays the only thing that changes settings.
+// The Worker never talks to the inverter; the Mac controller stays the only thing that changes settings. The app can
+// leave plan controls for today here; the Mac collects them with its next sync, checks them again and applies them.
 
 import { allowedEndpoint, sendPush } from "./push.js";
 
@@ -103,7 +104,9 @@ async function ingest(request, env) {
     await env.DB.prepare("DELETE FROM meta WHERE key = 'silent_alerted'").run();
     await pushAll(env, { title: "Solar battery", body: "The Mac controller is syncing again." });
   }
-  return json({ ok: true, samples: clean.length, events: events.length, last: clean.length ? clean[clean.length - 1][0] : null });
+  const controls = await getMeta(env, "controls");
+  return json({ ok: true, samples: clean.length, events: events.length, last: clean.length ? clean[clean.length - 1][0] : null,
+    controls: controls ? JSON.parse(controls) : null });
 }
 
 async function notify(request, env) {
@@ -115,6 +118,41 @@ async function notify(request, env) {
 }
 
 // ---------------------------------------------------------------- app (app token)
+
+// Plan controls for one day (the controller's local date). Every field is optional; missing means automatic.
+//   skip_buy: true      no grid buying in the 10am-2pm window (solar only)
+//   target: 15-90       % to leave at 9pm (90 keeps the battery for the night: no export)
+//   hold_until: "HH:MM" the controller changes nothing (except the main switch guard) until this time
+function cleanControls(body) {
+  if (!body || typeof body !== "object" || !/^\d{4}-\d\d-\d\d$/.test(body.day || "")) throw new RangeError("day required");
+  const out = { day: body.day, rev: Date.now() };
+  if (body.skip_buy === true) out.skip_buy = true;
+  if (body.target != null) {
+    if (!Number.isInteger(body.target) || body.target < 15 || body.target > 90) throw new RangeError("target must be 15-90");
+    out.target = body.target;
+  }
+  if (body.hold_until != null) {
+    const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(body.hold_until);
+    if (!m) throw new RangeError("hold_until must be HH:MM");
+    out.hold_until = body.hold_until;
+  }
+  return out;
+}
+
+async function controls(env) {
+  const c = await getMeta(env, "controls");
+  return json(c ? JSON.parse(c) : null);
+}
+
+async function setControls(request, env) {
+  let c;
+  try { c = cleanControls(await readJson(request, 2_000)); } catch (err) {
+    if (err instanceof RangeError) return json({ error: err.message }, 400);
+    throw err;
+  }
+  await putMeta(env, "controls", JSON.stringify(c)).run();
+  return json(c);
+}
 
 async function status(env) {
   const [s, last, ev] = await Promise.all([
@@ -178,6 +216,8 @@ async function handle(request, env) {
     case "GET /api/status": return status(env);
     case "GET /api/samples": return samples(url, env);
     case "GET /api/days": return days(url, env);
+    case "GET /api/controls": return controls(env);
+    case "PUT /api/controls": return setControls(request, env);
     case "POST /api/push/subscribe": return subscribe(request, env);
     case "POST /api/push/unsubscribe": return unsubscribe(request, env);
     case "POST /api/push/test": return json(await pushAll(env, { title: "Solar battery", body: "Test notification: this phone will get battery alerts." }));
