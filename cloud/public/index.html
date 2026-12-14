@@ -242,6 +242,10 @@ code { font-size: 12px; color: #d7dbe0; }
 #houseArt .bat { fill: #E4E7EA; }
 #houseArt .bat-side { fill: #B9BFC6; }
 #houseArt .bat-top { fill: #F7F8F9; }
+#houseArt .pad { fill: #4A4F56; }
+#houseArt .pad-edge { fill: #33373D; }
+#houseArt .stand { stroke: #6B727B; stroke-width: 1.2; }
+#houseArt .conduit { fill: none; stroke: #5C5448; stroke-width: 1; stroke-linejoin: round; }
 #houseArt .led { stroke: #3DD68C; stroke-width: 1.6; stroke-linecap: round; }
 #houseArt .pole { stroke: #4A4038; stroke-width: 2.4; stroke-linecap: round; }
 #houseArt .wire { fill: none; stroke: #2C3137; stroke-width: 0.9; }
@@ -489,24 +493,32 @@ code { font-size: 12px; color: #d7dbe0; }
 <polygon class="fascia" points="72.0,3.7 138.8,21.6 138.8,24.0 72.0,6.1"/>
 <polygon class="fascia-r" points="138.8,21.6 154.0,8.8 154.0,11.1 138.8,24.0"/>
 <polygon class="meter" points="152.7,24.0 156.0,21.3 156.0,11.6 152.7,14.3"/>
-<polygon class="inv-side" points="158.3,21.6 161.5,22.5 161.5,7.5 158.3,6.7"/>
-<polygon class="inv" points="161.5,22.5 166.8,18.0 166.8,3.1 161.5,7.5"/>
-<circle class="logo" cx="163.0" cy="9.3" r="1.6"/>
-<polygon class="inv-screen" points="163.4,14.5 165.7,12.6 165.7,9.7 163.4,11.7"/>
-<polygon class="bat-side" points="170.0,24.8 177.0,26.6 177.0,4.5 170.0,2.7"/>
-<polygon class="bat" points="177.0,26.6 184.0,20.7 184.0,-1.4 177.0,4.5"/>
-<polygon class="bat-top" points="170.0,2.7 177.0,4.5 184.0,-1.4 177.1,-3.3"/>
-<path id="batLed" class="led" d="M173.5,19.2 L173.5,9.5"/>
+<path class="conduit" d="M166.0,-1.3 L168.9,-3.8 L168.9,4.9 L187.8,10.0"/>
+<path class="conduit" d="M184.9,19.0 L165.9,13.9 L154.5,23.5 L154.5,22.2"/>
+<path id="flow-solar" class="flow f-solar" d="M113.4,-35.5 L139.0,-14.1 L166.0,-1.3 L168.9,-3.8 L168.9,4.9 L187.8,10.0"/>
+<path id="flow-house" class="flow f-house" d="M184.9,19.0 L165.9,13.9 L154.5,23.5 L154.5,22.2"/>
+<polygon class="shade" points="163.3,44.4 182.3,49.5 208.2,30.4 189.3,25.3"/>
+<polygon class="pad-edge" points="164.6,44.1 181.0,48.5 181.0,47.5 164.6,43.1"/>
+<polygon class="pad-edge" points="181.0,48.5 202.6,30.2 202.6,29.2 181.0,47.5"/>
+<polygon class="pad" points="164.6,43.1 181.0,47.5 202.6,29.2 186.2,24.8"/>
+<path class="stand" d="M185.8,32.8 L185.8,23.5"/>
+<path class="stand" d="M189.9,29.4 L189.9,20.0"/>
+<polygon class="inv-side" points="182.4,23.5 187.5,24.9 187.5,12.5 182.4,11.2"/>
+<polygon class="inv" points="187.5,24.9 193.3,19.9 193.3,7.6 187.5,12.5"/>
+<polygon class="inv-side" points="182.4,11.2 187.5,12.5 193.3,7.6 188.3,6.2"/>
+<circle class="logo" cx="188.9" cy="13.9" r="1.6"/>
+<polygon class="inv-screen" points="190.1,20.1 192.2,18.3 192.2,13.8 190.1,15.5"/>
+<polygon class="bat-side" points="168.9,42.9 177.7,45.3 177.7,21.0 168.9,18.6"/>
+<polygon class="bat" points="177.7,45.3 184.1,39.9 184.1,15.5 177.7,21.0"/>
+<polygon class="bat-top" points="168.9,18.6 177.7,21.0 184.1,15.5 175.3,13.2"/>
+<path id="batLed" class="led" d="M179.2,24.9 L179.2,37.3"/>
+<path class="conduit" d="M186.2,24.5 L186.2,33.4 L189.5,36.9 L182.8,42.6 L180.9,39.7"/>
+<path id="flow-batt" class="flow f-batt" d="M186.2,24.5 L186.2,33.4 L189.5,36.9 L182.8,42.6 L180.9,39.7"/>
 <path class="pole" d="M229.0,45.1L229.0,-32.9"/>
 <path class="pole" d="M226.1,-25.2L231.9,-30.2"/>
 <path class="wire" d="M158.0,7.3 Q193.5,9.3 229.0,-27.0"/>
 <path class="wire" d="M158.0,13.8L158.0,7.3"/>
-<g class="flows">
-<path id="flow-solar" class="flow f-solar" d="M113.4,-35.5 L139.0,-14.1 L166.0,-1.3 L164.1,5.3"/>
-<path id="flow-batt" class="flow f-batt" d="M167.4,14.3 L173.8,8.9"/>
-<path id="flow-house" class="flow f-house" d="M161.5,14.7 L156.3,16.2 L137.0,32.5 L125.7,30.1"/>
 <path id="flow-grid" class="flow f-grid" d="M158.0,13.8 L158.0,7.3 Q193.5,9.3 229.0,-27.0"/>
-</g>
 <path class="rail-f" d="M-36.9,27.9L162.4,81.3"/>
 <path class="rail-f" d="M-36.9,20.1L162.4,73.5"/>
 <path class="picket-f" d="M-35.6,30.2L-35.6,18.2"/>
