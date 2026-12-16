@@ -22,10 +22,15 @@ If the Mac sleeps or the controller stops, the inverter still charges 10am-2pm a
 **Solar estimate.** Hourly sunshine forecast from Open-Meteo (free, no account; the request carries the
 `latitude`/`longitude` from the config rounded to 2 decimals) times a PV factor learned from the panels' real output (one median per day; days under 60% of the best recent day are
 left out because the forecast missed the clouds there, and the median of the other last 7 days is used),
-nudged toward the current output for the next 1.5 hours. If the forecast is unavailable it falls back to a clear-sky
+scaled by how today has gone so far (today's real solar against the forecast since 9am, from 0.15 to 1.5 times,
+fading back over about 4 hours; the log shows it as `day ratio`), and nudged toward the current output for the next
+1.5 hours. Until there is an hour of today's readings, hours the forecast gives at least 90% cloud cover count only
+30% of their forecast sunshine, because the weather models often give fair-weather sunshine under thick cloud. If the forecast is unavailable it falls back to a clear-sky
 curve scaled to the last 20 minutes. On a hot afternoon (forecast above 28°C between 2pm and 5pm) the plan expects 350 W more house
 load per degree, up to 4 kW, for air conditioning. At 5pm each day it compares the 2-5pm house load (without the car) with the forecast high and refits the W per degree from the last 21 days, once 3 days were at least 2°C above 28°C (kept between 150 and 600 W). The log shows it as `air-con: ...`. From 11am it keeps only the share of that allowance the house has really used over the last hour, but never less than half. The plan counts 80% of the expected spare solar, or 90% once today's forecast has matched the
-panels' real output within 10% for at least an hour. Grid buying starts when at least 1 kWh would no longer fit later, and once started it continues until that drops below 0.5 kWh, so the mode does not switch back and forth every 15 minutes. Set `{"forecast": false}` in `config.json` to turn it off.
+panels' real output within 10% for at least an hour, or only 50% once today's solar has fallen more than 30% short
+of the forecast. Grid buying starts when at least 1 kWh would no longer fit later (on a day 30% short of the forecast,
+as soon as at least 1 kWh is needed), and once started it continues until that drops below 0.5 kWh, so the mode does not switch back and forth every 15 minutes. Set `{"forecast": false}` in `config.json` to turn it off.
 
 **Night reserve.** Below its 10% floor the inverter charges the battery from the grid at about 10 kW on its own,
 which costs the 32c off-peak rate and adds 10 kW to whatever the house draws. From 8am the controller works out how much

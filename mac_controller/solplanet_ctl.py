@@ -53,6 +53,12 @@ DEFAULTS = {
     "solar_trust": 0.8,           # count only this share of expected spare solar
     "solar_trust_good": 0.9,      # ... when today's forecast has matched real solar within forecast_good_pct
     "forecast_good_pct": 10,
+    "solar_trust_bad": 0.5,       # ... when today's solar has fallen short of the forecast by more than forecast_bad_pct
+    "forecast_bad_pct": 30,       # (also: no waiting to buy later while the forecast is this far off)
+    "bias_min": 0.15,             # least share of the forecast that today's real-vs-forecast ratio can scale it to
+    "bias_fade_h": 4.0,           # that ratio fades back toward the plain forecast over about this many hours
+    "cloud_cap_pct": 90,          # hours forecast with at least this much cloud cover ...
+    "cloud_cap_factor": 0.3,      # ... count only this share of the forecast sunshine
     "future_load_cap_w": 3000,    # do not assume a big load (car) runs until 5pm
     "grid_limit_w": 11500,        # planning limit for total grid draw (63 A main switch)
     "guard_trip_w": 12000,        # cut charge power above this
@@ -677,13 +683,15 @@ PV_K = {"k": None}  # learned PV kW per 1000 W/m2
 
 def fetch_forecast() -> None:
     lat, lon = round(CFG["latitude"], 2), round(CFG["longitude"], 2)
-    url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s&hourly=shortwave_radiation,temperature_2m"
+    url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s"
+           "&hourly=shortwave_radiation,temperature_2m,cloud_cover"
            "&forecast_days=2&timeformat=unixtime&timezone=auto" % (lat, lon))
     req = urllib.request.Request(url, headers={"User-Agent": "solar-battery-controller"})
     with urllib.request.urlopen(req, timeout=20) as r:
         data = json.loads(r.read().decode())
     hourly = data["hourly"]
     FORECAST.update(t=[x - 1800 for x in hourly["time"]], ghi=[float(v or 0) for v in hourly["shortwave_radiation"]],
+                    cloud=[float(v) if v is not None else 0.0 for v in hourly.get("cloud_cover") or []],
                     temp_t=list(hourly["time"]), temp=[v for v in hourly["temperature_2m"]], fetched=time.time())
 
 
@@ -851,6 +859,16 @@ def ghi_at(t: float) -> float:
     return 0.0
 
 
+def overcast(t: float) -> bool:
+    """The forecast hour around t has at least cloud_cap_pct cloud cover. The weather models often give fair-weather
+    sunshine under thick cloud, so until today's own readings show how far off they are, only a share counts."""
+    ts, cloud = FORECAST["t"], FORECAST.get("cloud") or []
+    if len(cloud) != len(ts):
+        return False
+    i = min(range(len(ts)), key=lambda k: abs(ts[k] - t))
+    return cloud[i] >= CFG["cloud_cap_pct"]
+
+
 def pv_k() -> float:
     return PV_K["k"] or CFG["pv_kw_per_sun"]
 
@@ -934,21 +952,39 @@ def solar_trust() -> float:
     err = forecast_error_pct()
     if CFG.get("forecast") and err is not None and abs(err) <= CFG["forecast_good_pct"]:
         return CFG["solar_trust_good"]
+    if forecast_failing():
+        return CFG["solar_trust_bad"]
     return CFG["solar_trust"]
+
+
+def forecast_failing() -> bool:
+    """Today's real solar has fallen well short of the forecast (for at least an hour of readings)."""
+    err = forecast_error_pct()
+    return bool(CFG.get("forecast")) and err is not None and err <= -CFG["forecast_bad_pct"]
+
+
+def day_bias() -> float | None:
+    """Today's real PV / forecast PV so far, or None before there is an hour of readings."""
+    err = forecast_error_pct()
+    return None if err is None else min(max(1 + err / 100, CFG["bias_min"]), 1.5)
 
 
 def solar_model(pv_avg: float, t: float | None = None) -> dict:
     """Expected solar from now on.
 
-    With the forecast: forecast sunshine x learned PV factor, nudged toward what the panels make right now; the nudge
-    fades over about 1.5 hours because clouds come and go. Without it: clear-sky sine shape scaled to the last
-    20 minutes of real output.
+    With the forecast: forecast sunshine x learned PV factor, scaled by how today has gone so far (real vs forecast,
+    fading back over about bias_fade_h hours), and nudged toward what the panels make right now (fading over about
+    1.5 hours, because clouds come and go). Before there is an hour of readings today, hours forecast as overcast
+    count only cloud_cap_factor of their sunshine. Without the forecast: clear-sky sine shape scaled to the last
+    20 minutes.
     """
     t = time.time() if t is None else t
     if CFG.get("forecast") and forecast_ok(t):
         fc_now = pv_k() * ghi_at(t)
-        ratio = min(max(pv_avg / fc_now, 0.5), 1.5) if fc_now > 300 else 1.0
-        return {"fc": True, "t0": t, "ratio": ratio, "sset": sun_times(dt.date.fromtimestamp(t))[1]}
+        bias = day_bias()
+        ratio = min(max(pv_avg / fc_now, CFG["bias_min"]), 1.5) if fc_now > 300 else (bias or 1.0)
+        return {"fc": True, "t0": t, "ratio": ratio, "bias": bias or 1.0, "cap": bias is None,
+                "sset": sun_times(dt.date.fromtimestamp(t))[1]}
     rise, sset = sun_times(dt.date.fromtimestamp(t))
     rise, sset = rise + 900, sset - 900
     span = sset - rise
@@ -965,7 +1001,12 @@ def solar_kwh(model: dict, t1: float, t2: float) -> float:
         while t < t2:
             dt_s = min(step_s, t2 - t)
             mid = t + dt_s / 2
-            nudge = 1 + (model["ratio"] - 1) * math.exp(-max(mid - model["t0"], 0) / 5400)
+            age = max(mid - model["t0"], 0)
+            bias = model.get("bias", 1.0)
+            day = 1 + (bias - 1) * math.exp(-age / (CFG["bias_fade_h"] * 3600))
+            nudge = day * (1 + (model["ratio"] / bias - 1) * math.exp(-age / 5400))
+            if model.get("cap", True) and overcast(mid):
+                nudge = min(nudge, CFG["cloud_cap_factor"])
             kw = min(pv_k() * ghi_at(mid) / 1000 * nudge, CFG["clear_sky_peak_kw"] * 1.1)
             total += kw * dt_s / 3600
             t += dt_s
@@ -1008,6 +1049,8 @@ def midday_plan(d: dict, pv_avg: float, load_avg: float, start: bool, mode_now: 
     # Grid can add at most (battery max - spare solar) per hour, so only buy what would no longer fit later.
     rate_w = max(min(CFG["batt_max_charge_w"] - spare_w, CFG["grid_limit_w"] - d["load"]), 1000)
     later_kwh = max(h_before - 0.25 - CFG["defer_margin_h"], 0) * rate_w / 1000
+    if forecast_failing():  # the solar estimate is not holding up today: buy as soon as the gap is clear
+        later_kwh = 0.0
     buy_now_kwh = max(grid_kwh - later_kwh, 0)
     if buy_now_kwh > 0:  # buy at the full rate until the next check
         pin = int(min(spare_w + rate_w, CFG["batt_max_charge_w"], CFG["grid_limit_w"] - d["load"] + d["pv"]) // 100 * 100)
@@ -1247,7 +1290,8 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
                    f"Spare solar expected by 5pm: about {p['spare_kwh']:.0f} kWh.")
         err = forecast_error_pct()
         log(f"midday plan: {summary} grid {p['grid_kwh']:.1f} kWh (fits later: {p['latest_kwh']:.1f}), "
-            f"trust {solar_trust():.0%} (forecast error {'n/a' if err is None else f'{err:+.0f}%'}), "
+            f"trust {solar_trust():.0%} (forecast error {'n/a' if err is None else f'{err:+.0f}%'}, "
+            f"day ratio {day_bias() or 1:.2f}), "
             f"air-con allowance {aircon_share(base_w, hot_extra_w(now.date())) * hot_extra_w(now.date()):.0f} W, "
             f"pin {p['pin']} W, use_grid {p['use_grid']}")
         state["plan_kwh"] = round(p["grid_kwh"] if p["use_grid"] else 0, 1)
