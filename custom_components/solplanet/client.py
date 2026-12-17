@@ -15,7 +15,13 @@ import logging
 import time
 from typing import Any
 
-from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
+from aiohttp import (
+    ClientConnectorError,
+    ClientError,
+    ClientResponse,
+    ClientSession,
+    ClientTimeout,
+)
 
 from .modbus import DataType, ModbusRtuFrameGenerator
 
@@ -24,6 +30,10 @@ __copyright__ = "Zbigniew Motyka"
 __license__ = "MIT"
 
 _LOGGER = logging.getLogger(__name__)
+
+# Endpoints the dongle is known to serve: plain HTTP on 8484, and on some
+# firmware only HTTPS (self-signed certificate) on 443.
+DONGLE_ENDPOINTS: tuple[tuple[str, int], ...] = (("http", 8484), ("https", 443))
 
 
 # ============================================================================
@@ -75,12 +85,46 @@ class SolplanetClient:
         endpoint: str,
         json_payload: Any | None = None,
     ) -> Any:
-        """Perform an HTTP request with timeout/retry handling."""
-        url = self.get_url(endpoint)
+        """Perform an HTTP request, switching dongle endpoint when the current one is closed."""
+        try:
+            return await self._request_endpoint(self.scheme, self.port, method, endpoint, json_payload)
+        except ClientConnectorError:
+            # Nothing listens on the current scheme/port. Try the other known
+            # dongle endpoints and keep the one that answers.
+            for scheme, port in DONGLE_ENDPOINTS:
+                if (scheme, port) == (self.scheme, self.port):
+                    continue
+                try:
+                    result = await self._request_endpoint(scheme, port, method, endpoint, json_payload)
+                except (TimeoutError, ClientError, json.JSONDecodeError):
+                    continue
+                _LOGGER.info(
+                    "Dongle %s does not accept %s on port %s; using %s on port %s",
+                    self.host,
+                    self.scheme,
+                    self.port,
+                    scheme,
+                    port,
+                )
+                self.scheme = scheme
+                self.port = port
+                return result
+            raise
+
+    async def _request_endpoint(
+        self,
+        scheme: str,
+        port: int,
+        method: str,
+        endpoint: str,
+        json_payload: Any | None = None,
+    ) -> Any:
+        """Perform an HTTP request against one scheme/port with timeout/retry handling."""
+        url = f"{scheme}://{self.host}:{port}/{endpoint}"
         kwargs: dict[str, Any] = {}
 
         # Many of these dongles use a self-signed certificate on https
-        if self.scheme == "https":
+        if scheme == "https":
             kwargs["ssl"] = False
 
         # Use per-request timeout so we can tune for slow responses.

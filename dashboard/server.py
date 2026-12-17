@@ -69,15 +69,30 @@ def save_config(cfg: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 # Thin HTTP wrapper (mirrors SolplanetClient from the HA integration)
 # ---------------------------------------------------------------------------
+# Endpoints the dongle is known to serve: plain HTTP on 8484, and on some
+# firmware only HTTPS (self-signed certificate) on 443.
+DONGLE_ENDPOINTS = (("http", 8484), ("https", 443))
+# (ip, configured port) -> base URL that last answered, so later requests skip
+# the closed endpoint.
+_WORKING_BASE_URLS: dict[tuple[str, int], str] = {}
+
+
 class InverterClient:
     def __init__(self, ip: str, port: int = 8484, timeout: int = 15) -> None:
-        self.base_url = f"http://{ip}:{port}/"
+        self._key = (ip, port)
+        scheme = "https" if port == 443 else "http"
+        self._candidates = [f"{scheme}://{ip}:{port}/"]
+        for alt_scheme, alt_port in DONGLE_ENDPOINTS:
+            url = f"{alt_scheme}://{ip}:{alt_port}/"
+            if url not in self._candidates:
+                self._candidates.append(url)
+        self.base_url = _WORKING_BASE_URLS.get(self._key, self._candidates[0])
         self.timeout = aiohttp.ClientTimeout(total=timeout)
 
     def _make_session(self) -> aiohttp.ClientSession:
-        # Use a plain TCP connector with SSL disabled - inverter dongles speak
-        # plain HTTP only. Without force_close=True some dongles drop persistent
-        # connections silently and subsequent requests hang.
+        # Certificate checks are disabled because HTTPS dongles use a
+        # self-signed certificate. Without force_close=True some dongles drop
+        # persistent connections silently and subsequent requests hang.
         connector = aiohttp.TCPConnector(ssl=False, force_close=True)
         return aiohttp.ClientSession(
             connector=connector,
@@ -85,22 +100,41 @@ class InverterClient:
             connector_owner=True,
         )
 
+    async def _request(self, method: str, endpoint: str, payload: Any = None) -> str:
+        try:
+            return await self._request_base(self.base_url, method, endpoint, payload)
+        except aiohttp.ClientConnectorError:
+            # Nothing listens on the current endpoint. Try the other known
+            # dongle endpoints and keep the one that answers.
+            for base_url in self._candidates:
+                if base_url == self.base_url:
+                    continue
+                try:
+                    text = await self._request_base(base_url, method, endpoint, payload)
+                except (TimeoutError, aiohttp.ClientError):
+                    continue
+                _LOGGER.info("Inverter did not accept %s; using %s", self.base_url, base_url)
+                self.base_url = base_url
+                _WORKING_BASE_URLS[self._key] = base_url
+                return text
+            raise
+
+    async def _request_base(self, base_url: str, method: str, endpoint: str, payload: Any) -> str:
+        kwargs = {"json": payload} if method == "POST" else {}
+        async with (
+            self._make_session() as session,
+            session.request(method, base_url + endpoint, **kwargs) as resp,
+        ):
+            resp.raise_for_status()
+            content = await resp.read()
+            return content.strip().decode(resp.get_encoding() or "utf-8", "replace")
+
     async def get(self, endpoint: str) -> Any:
-        async with self._make_session() as session:
-            async with session.get(self.base_url + endpoint) as resp:
-                resp.raise_for_status()
-                content = await resp.read()
-                text = content.strip().decode(resp.get_encoding() or "utf-8", "replace")
-                return json.loads(text)
+        return json.loads(await self._request("GET", endpoint))
 
     async def post(self, endpoint: str, data: Any) -> Any:
-        payload = _to_serialisable(data)
-        async with self._make_session() as session:
-            async with session.post(self.base_url + endpoint, json=payload) as resp:
-                resp.raise_for_status()
-                content = await resp.read()
-                text = content.strip().decode(resp.get_encoding() or "utf-8", "replace")
-                return json.loads(text) if text.strip() else {}
+        text = await self._request("POST", endpoint, _to_serialisable(data))
+        return json.loads(text) if text.strip() else {}
 
 
 def _to_serialisable(obj: Any) -> Any:
@@ -483,29 +517,31 @@ async def _try_inverter(ip: str, timeout: float = 1.5) -> dict | None:
     connector = aiohttp.TCPConnector(ssl=False, force_close=True)
     t = aiohttp.ClientTimeout(total=timeout)
     async with aiohttp.ClientSession(connector=connector, timeout=t, connector_owner=True) as s:
-        # Try V2 on port 8484 (primary dongle port)
-        try:
-            async with s.get(f"http://{ip}:8484/getdev.cgi?device=2") as resp:
-                if resp.status == 200:
-                    data = json.loads(await resp.read())
-                    if isinstance(data, dict) and "inv" in data:
-                        inv_list = data.get("inv", [])
-                        sn = inv_list[0].get("sn", "") if inv_list else ""
-                        mod = inv_list[0].get("mod", "") if inv_list else ""
-                        return {"ip": ip, "sn": sn, "model": mod, "version": "v2"}
-        except Exception:
-            pass
-        # Try V1 on port 8484
-        try:
-            async with s.get(f"http://{ip}:8484/invinfo.cgi") as resp:
-                if resp.status == 200:
-                    data = json.loads(await resp.read())
-                    if isinstance(data, dict) and "inv" in data:
-                        inv_list = data.get("inv", [])
-                        sn = inv_list[0].get("sn", "") if inv_list else ""
-                        return {"ip": ip, "sn": sn, "model": "", "version": "v1"}
-        except Exception:
-            pass
+        # Dongles serve HTTP on 8484 or, on some firmware, only HTTPS on 443.
+        for base in (f"http://{ip}:8484", f"https://{ip}"):
+            # Try V2
+            try:
+                async with s.get(f"{base}/getdev.cgi?device=2") as resp:
+                    if resp.status == 200:
+                        data = json.loads(await resp.read())
+                        if isinstance(data, dict) and "inv" in data:
+                            inv_list = data.get("inv", [])
+                            sn = inv_list[0].get("sn", "") if inv_list else ""
+                            mod = inv_list[0].get("mod", "") if inv_list else ""
+                            return {"ip": ip, "sn": sn, "model": mod, "version": "v2"}
+            except Exception:
+                pass
+            # Try V1
+            try:
+                async with s.get(f"{base}/invinfo.cgi") as resp:
+                    if resp.status == 200:
+                        data = json.loads(await resp.read())
+                        if isinstance(data, dict) and "inv" in data:
+                            inv_list = data.get("inv", [])
+                            sn = inv_list[0].get("sn", "") if inv_list else ""
+                            return {"ip": ip, "sn": sn, "model": "", "version": "v1"}
+            except Exception:
+                pass
     return None
 
 

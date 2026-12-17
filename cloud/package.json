@@ -1,0 +1,13 @@
+{
+  "name": "solar-battery-cloud",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler d1 migrations apply solar-battery --local && wrangler dev --port 8787",
+    "test": "node test/push.test.mjs",
+    "deploy": "wrangler d1 migrations apply solar-battery --remote && wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.165.0"
+  }
+}
