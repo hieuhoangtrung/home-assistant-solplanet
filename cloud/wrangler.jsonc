@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "solar-battery",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "solar-battery",
+      // Replaced with the real id by `node scripts/setup.mjs --deploy` (ids are not secret).
+      "database_id": "e0f837e6-98bd-4f4e-b1fa-a660a0ca8ff5",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Every 5 minutes: alert when the Mac controller stops syncing.
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "observability": { "enabled": true }
+  // Secrets (wrangler secret put, or .dev.vars locally): DEVICE_TOKEN, APP_TOKEN,
+  // VAPID_PUBLIC_KEY, VAPID_PRIVATE_JWK, VAPID_SUBJECT.
+}
