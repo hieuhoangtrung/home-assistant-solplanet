@@ -1,0 +1,361 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		1E4D31722130279F6B604A02 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 03E5A6B9723BA16F6C00D14D /* Assets.xcassets */; };
+		35A6B541AEBCA6821ACC9668 /* SolarBatteryApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2478227C7A8B79639F78585 /* SolarBatteryApp.swift */; };
+		3785DDDAFD369E46D05553A6 /* API.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E811AEC840BC14C055CBAC6 /* API.swift */; };
+		458798FB31CB907A164286A5 /* PairView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E28F55E0B7C71413E4E70978 /* PairView.swift */; };
+		55A3C92B7A0F43209B468D39 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8550A6E082564D25005675C /* Theme.swift */; };
+		891458BB536390A2F4715E24 /* house.html in Resources */ = {isa = PBXBuildFile; fileRef = 428A501DDC019E4854FD1012 /* house.html */; };
+		8BC555285C868732489BEA88 /* PlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BE408D9DA314FA7442C0B6A /* PlanView.swift */; };
+		93722C1DA2EB37C2F271B5C4 /* HistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DA566544415DAD2B3A66848 /* HistoryView.swift */; };
+		9C1219263A438180213EDDF4 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = A23B4D9F5E9A728FA4418734 /* Models.swift */; };
+		B3764156DB5DAD0805F9F158 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECDC3292D31DF909106057A0 /* AppModel.swift */; };
+		C9831A89D6D615F4BCADFB1A /* NowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88C8649F6F16BC8A7B148C47 /* NowView.swift */; };
+		FEFB71838BFC2614CC79265A /* HouseView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 901678A2692E4AA86FBD641B /* HouseView.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		03E5A6B9723BA16F6C00D14D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		3BE408D9DA314FA7442C0B6A /* PlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanView.swift; sourceTree = "<group>"; };
+		428A501DDC019E4854FD1012 /* house.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = house.html; sourceTree = "<group>"; };
+		4308D638070D221E2F98DEFE /* SolarBattery.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = SolarBattery.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4E7235CDD6AC09A6ECCC03F1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		4E811AEC840BC14C055CBAC6 /* API.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = API.swift; sourceTree = "<group>"; };
+		88C8649F6F16BC8A7B148C47 /* NowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowView.swift; sourceTree = "<group>"; };
+		901678A2692E4AA86FBD641B /* HouseView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HouseView.swift; sourceTree = "<group>"; };
+		9DA566544415DAD2B3A66848 /* HistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryView.swift; sourceTree = "<group>"; };
+		A23B4D9F5E9A728FA4418734 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		C2478227C7A8B79639F78585 /* SolarBatteryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SolarBatteryApp.swift; sourceTree = "<group>"; };
+		D8550A6E082564D25005675C /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		E28F55E0B7C71413E4E70978 /* PairView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairView.swift; sourceTree = "<group>"; };
+		ECDC3292D31DF909106057A0 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		0239FB70B1A9FA987F585574 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				4308D638070D221E2F98DEFE /* SolarBattery.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		4DA25D6DCC895E2636AE8A51 = {
+			isa = PBXGroup;
+			children = (
+				D6582A103ACD4AB55B217668 /* SolarBattery */,
+				0239FB70B1A9FA987F585574 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		D6582A103ACD4AB55B217668 /* SolarBattery */ = {
+			isa = PBXGroup;
+			children = (
+				4E811AEC840BC14C055CBAC6 /* API.swift */,
+				ECDC3292D31DF909106057A0 /* AppModel.swift */,
+				03E5A6B9723BA16F6C00D14D /* Assets.xcassets */,
+				9DA566544415DAD2B3A66848 /* HistoryView.swift */,
+				901678A2692E4AA86FBD641B /* HouseView.swift */,
+				4E7235CDD6AC09A6ECCC03F1 /* Info.plist */,
+				A23B4D9F5E9A728FA4418734 /* Models.swift */,
+				88C8649F6F16BC8A7B148C47 /* NowView.swift */,
+				E28F55E0B7C71413E4E70978 /* PairView.swift */,
+				3BE408D9DA314FA7442C0B6A /* PlanView.swift */,
+				C2478227C7A8B79639F78585 /* SolarBatteryApp.swift */,
+				D8550A6E082564D25005675C /* Theme.swift */,
+				FD9F41C23147B94DBDFFE551 /* Resources */,
+			);
+			path = SolarBattery;
+			sourceTree = "<group>";
+		};
+		FD9F41C23147B94DBDFFE551 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				428A501DDC019E4854FD1012 /* house.html */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A66BE76B41AB0C3A2BD5EB4C /* SolarBattery */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 98EE25DD29CA374AC74B16C9 /* Build configuration list for PBXNativeTarget "SolarBattery" */;
+			buildPhases = (
+				9A6B60241A6B494188B7D9F8 /* Sources */,
+				7EB1731F4B00D655C3CD1A5D /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = SolarBattery;
+			packageProductDependencies = (
+			);
+			productName = SolarBattery;
+			productReference = 4308D638070D221E2F98DEFE /* SolarBattery.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		B0301D88F9D7EECD979287C6 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					A66BE76B41AB0C3A2BD5EB4C = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 9BE7D64D2F29037523054C40 /* Build configuration list for PBXProject "SolarBattery" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 4DA25D6DCC895E2636AE8A51;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 0239FB70B1A9FA987F585574 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A66BE76B41AB0C3A2BD5EB4C /* SolarBattery */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		7EB1731F4B00D655C3CD1A5D /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1E4D31722130279F6B604A02 /* Assets.xcassets in Resources */,
+				891458BB536390A2F4715E24 /* house.html in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		9A6B60241A6B494188B7D9F8 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				3785DDDAFD369E46D05553A6 /* API.swift in Sources */,
+				B3764156DB5DAD0805F9F158 /* AppModel.swift in Sources */,
+				93722C1DA2EB37C2F271B5C4 /* HistoryView.swift in Sources */,
+				FEFB71838BFC2614CC79265A /* HouseView.swift in Sources */,
+				9C1219263A438180213EDDF4 /* Models.swift in Sources */,
+				C9831A89D6D615F4BCADFB1A /* NowView.swift in Sources */,
+				458798FB31CB907A164286A5 /* PairView.swift in Sources */,
+				8BC555285C868732489BEA88 /* PlanView.swift in Sources */,
+				35A6B541AEBCA6821ACC9668 /* SolarBatteryApp.swift in Sources */,
+				55A3C92B7A0F43209B468D39 /* Theme.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		115E92CEE117EB25D83FA50F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		58DADBC8861139C24EA9D323 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_PREVIEWS = YES;
+				INFOPLIST_FILE = SolarBattery/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.hieuhoangtrung.solarbattery;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		63F6B31D3FAC664976E7202D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		81285C1F7BFCBC245E251259 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_PREVIEWS = YES;
+				INFOPLIST_FILE = SolarBattery/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.hieuhoangtrung.solarbattery;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		98EE25DD29CA374AC74B16C9 /* Build configuration list for PBXNativeTarget "SolarBattery" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				81285C1F7BFCBC245E251259 /* Debug */,
+				58DADBC8861139C24EA9D323 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		9BE7D64D2F29037523054C40 /* Build configuration list for PBXProject "SolarBattery" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				63F6B31D3FAC664976E7202D /* Debug */,
+				115E92CEE117EB25D83FA50F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = B0301D88F9D7EECD979287C6 /* Project object */;
+}
