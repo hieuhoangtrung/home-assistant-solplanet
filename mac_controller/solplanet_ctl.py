@@ -60,8 +60,8 @@ DEFAULTS = {
     "cloud_cap_pct": 90,          # hours forecast with at least this much cloud cover ...
     "cloud_cap_factor": 0.3,      # ... count only this share of the forecast sunshine
     "future_load_cap_w": 3000,    # do not assume a big load (car) runs until 5pm
-    "grid_limit_w": 11500,        # planning limit for total grid draw (63 A main switch)
-    "guard_trip_w": 12000,        # cut charge power above this
+    "grid_limit_w": 12500,        # planning limit for grid import (the supply handles 13 kW; solar on top is extra)
+    "guard_trip_w": 13000,        # cut charge power when grid import goes above this
     "pin_ceiling_w": 7000,
     "batt_max_charge_w": 10000,   # most the battery takes; Pin can follow solar up to this
     "export_trigger_w": 300,
@@ -264,6 +264,8 @@ def cloud_sync(state: dict) -> None:
         try:
             resp = _cloud_post("/api/ingest", payload)
             CLOUD["controls"] = resp.get("controls")
+            if "car" in resp:
+                CLOUD["car"] = resp.get("car")
             if batch:
                 CLOUD["synced"] = batch[-1][0]
             if events:
@@ -499,6 +501,7 @@ def update_status(d: dict, state: dict, now: dt.datetime) -> None:
         "money": {"buy": round(buy, 2), "sell": round(sell, 2), "supply": round(r["supply"] / 100, 2),
                   "net": round(buy - sell + r["supply"] / 100, 2)},
         "car": state.get("car_advice_now"), "dry_run": DRY_RUN, "controls": state.get("ctl_now") or {},
+        "car_home": car_home(state, now)[0], "car_home_auto": car_home(state, now)[1],
     })
     if (state.get("ctl_now") or {}).get("target"):
         STATUS["target"] = state["ctl_now"]["target"]
@@ -829,9 +832,32 @@ def car_from_load(s: dict, load: float, base_w: float) -> float:
     return s["w"] if s.get("on") else 0.0
 
 
+def car_setting_sync(state: dict) -> None:
+    """Pick up the "Tesla at home" setting from the last cloud sync (it stays until changed in the app)."""
+    if "car" not in CLOUD:
+        return
+    raw = CLOUD.pop("car") or {}
+    home = raw.get("home") if raw.get("home") in (True, False) else None
+    old = (state.get("car_setting") or {}).get("home")
+    state["car_setting"] = {"home": home, "rev": raw.get("rev")}
+    if home != old:
+        log("Tesla setting from the phone app: " + {True: "at home", False: "away", None: "automatic (weekly pattern)"}[home])
+
+
+def car_home(state: dict, now: dt.datetime) -> tuple[bool, bool]:
+    """Is the Tesla at home? Returns (home, automatic). Set in the phone app; automatic is the weekly pattern:
+    home Thursday to Sunday, away 8am-5pm Monday to Wednesday."""
+    home = (state.get("car_setting") or {}).get("home")
+    if home in (True, False):
+        return home, False
+    return now.weekday() in (3, 4, 5, 6) or not (8 * 60 <= minutes(now) < 17 * 60), True
+
+
 def update_car(state: dict, d: dict, base_w: float) -> None:
     det = state.setdefault("car_det", {})
     guess = car_from_load(det, d["load"], base_w)  # keep the detector warm even when the Wall Connector answers
+    if not car_home(state, dt.datetime.now())[0]:
+        guess = 0.0  # the car is away, so a big load is something else (air conditioning, oven)
     wc = wall_connector_w()
     was = CAR["w"]
     CAR.update(w=guess if wc is None else wc, src="readings" if wc is None else "wall connector")
@@ -1047,7 +1073,8 @@ def midday_plan(d: dict, pv_avg: float, load_avg: float, start: bool, mode_now: 
     pin = int(max(pin, 0) // 100 * 100)
     # Buy as late as possible: morning cloud makes the solar estimate low, and it is much better by early afternoon.
     # Grid can add at most (battery max - spare solar) per hour, so only buy what would no longer fit later.
-    rate_w = max(min(CFG["batt_max_charge_w"] - spare_w, CFG["grid_limit_w"] - d["load"]), 1000)
+    # Only grid import counts against the limit: load that solar covers does not use it.
+    rate_w = max(min(CFG["batt_max_charge_w"] - spare_w, CFG["grid_limit_w"] - max(d["load"] - d["pv"], 0)), 1000)
     later_kwh = max(h_before - 0.25 - CFG["defer_margin_h"], 0) * rate_w / 1000
     if forecast_failing():  # the solar estimate is not holding up today: buy as soon as the gap is clear
         later_kwh = 0.0
@@ -1234,6 +1261,7 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
     if done.get("day") != day:
         done.clear()
         done["day"] = day
+    car_setting_sync(state)
     ctl, ctl_changed = controls_today(state, now)
     target = ctl.get("target", target)
     held = bool(ctl.get("held"))  # hands off: change nothing except the main switch guard
@@ -1379,8 +1407,9 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
             state["surplus_alert_t"] = time.time()
             amps = int(min(max(-d["grid"] / VOLTS, MIN_AMPS), MAX_AMPS))
             notify(f"Battery full ({d['soc']:.0f}%) and {-d['grid'] / 1000:.1f} kW of solar is going to the grid at 3c. "
-                   f"Use it now: charge the Tesla at about {amps} A, or run the dishwasher, washing machine, dryer or "
-                   "air conditioning. It costs nothing while the grid figure stays negative.")
+                   "Use it now: " + (f"charge the Tesla at about {amps} A, or " if car_home(state, now)[0] else "")
+                   + "run the dishwasher, washing machine, dryer or air conditioning. "
+                   "It costs nothing while the grid figure stays negative.")
     else:
         state["surplus_streak"] = 0
 
@@ -1392,7 +1421,7 @@ def step(d: dict, state: dict, hist: deque, now: dt.datetime) -> None:
 
 def tesla_step(d: dict, state: dict, now: dt.datetime, pv_avg: float, load_avg: float,
                load_recent: float, base_w: float) -> None:
-    """Charging advice for the Tesla (home Thursday to Sunday; away 8am-5pm Monday to Wednesday).
+    """Charging advice for the Tesla while it is at home (see car_home: set in the phone app, or the weekly pattern).
 
     Besides the fixed reminders, a live check every 5 minutes from 10am compares the car's draw (house load minus the
     normal house load) with the largest current that still lets the home battery be full by 5pm, and says when to
@@ -1400,7 +1429,10 @@ def tesla_step(d: dict, state: dict, now: dt.datetime, pv_avg: float, load_avg: 
     """
     m, wd = minutes(now), now.weekday()
     done = state["done"]
-    home_day = wd in (3, 4, 5, 6)
+    home_day, _ = car_home(state, now)
+    if not home_day:  # no Tesla advice while the car is away
+        state["car_advice_now"] = None
+        return
     streak = state.setdefault("tesla_streak", {"night_load": 0})
     last = state.setdefault("tesla_last", {})
 

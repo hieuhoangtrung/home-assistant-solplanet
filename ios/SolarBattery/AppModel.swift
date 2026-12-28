@@ -7,6 +7,7 @@ final class AppModel {
     var pairing: Pairing? = PairingStore.load()
     var status: Status?
     var controls: PlanControls?
+    var carSetting: CarSetting?
     var days: [DayRow] = []
     var samples: [Sample] = []
     var dayOffset = 0 // 0 = today, -1 = yesterday, ...
@@ -44,8 +45,10 @@ final class AppModel {
         do {
             async let s = api.status()
             async let c = api.controls()
+            async let car = api.car()
             status = try await s
             controls = try await c
+            carSetting = try? await car
             lastError = nil
             lastRefresh = Date()
         } catch {
@@ -88,6 +91,11 @@ final class AppModel {
     var todaysControls: PlanControls? {
         guard let c = controls, c.day == (status?.day ?? Fmt.isoDay(Date())) else { return nil }
         return c
+    }
+
+    func setCar(home: Bool?) async throws {
+        guard let api else { return }
+        carSetting = try await api.setCar(home: home)
     }
 
     func saveControls(_ c: PlanControls) async throws {

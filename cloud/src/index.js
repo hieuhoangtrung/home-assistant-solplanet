@@ -104,9 +104,9 @@ async function ingest(request, env) {
     await env.DB.prepare("DELETE FROM meta WHERE key = 'silent_alerted'").run();
     await pushAll(env, { title: "Solar battery", body: "The Mac controller is syncing again." });
   }
-  const controls = await getMeta(env, "controls");
+  const [controls, car] = await Promise.all([getMeta(env, "controls"), getMeta(env, "car")]);
   return json({ ok: true, samples: clean.length, events: events.length, last: clean.length ? clean[clean.length - 1][0] : null,
-    controls: controls ? JSON.parse(controls) : null });
+    controls: controls ? JSON.parse(controls) : null, car: car ? JSON.parse(car) : null });
 }
 
 async function notify(request, env) {
@@ -151,6 +151,23 @@ async function setControls(request, env) {
     throw err;
   }
   await putMeta(env, "controls", JSON.stringify(c)).run();
+  return json(c);
+}
+
+// Whether the Tesla is at home. Unlike the plan controls it stays until changed.
+//   home: true / false, or null = automatic (the controller's weekly pattern)
+async function getCar(env) {
+  const c = await getMeta(env, "car");
+  return json(c ? JSON.parse(c) : { home: null });
+}
+
+async function setCar(request, env) {
+  const body = await readJson(request, 1_000);
+  if (!body || typeof body !== "object" || !(body.home === true || body.home === false || body.home === null)) {
+    return json({ error: "home must be true, false or null" }, 400);
+  }
+  const c = { home: body.home, rev: Date.now() };
+  await putMeta(env, "car", JSON.stringify(c)).run();
   return json(c);
 }
 
@@ -218,6 +235,8 @@ async function handle(request, env) {
     case "GET /api/days": return days(url, env);
     case "GET /api/controls": return controls(env);
     case "PUT /api/controls": return setControls(request, env);
+    case "GET /api/car": return getCar(env);
+    case "PUT /api/car": return setCar(request, env);
     case "POST /api/push/subscribe": return subscribe(request, env);
     case "POST /api/push/unsubscribe": return unsubscribe(request, env);
     case "POST /api/push/test": return json(await pushAll(env, { title: "Solar battery", body: "Test notification: this phone will get battery alerts." }));

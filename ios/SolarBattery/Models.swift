@@ -27,6 +27,18 @@ struct PlanControls: Codable, Hashable {
     var isAutomatic: Bool { skip_buy != true && target == nil && hold_until == nil }
 }
 
+/// Whether the Tesla is at home: true / false, or nil = automatic (the controller's weekly pattern).
+/// Unlike the plan controls it stays until changed.
+struct CarSetting: Codable, Equatable {
+    var home: Bool?
+    var rev: Double?
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(home, forKey: .home) // send null for automatic
+    }
+}
+
 struct Status: Codable {
     var time: String?
     var soc: Double?
@@ -51,6 +63,8 @@ struct Status: Codable {
     var error: String?
     var synced: Double?
     var events: [String]?
+    var car_home: Bool?
+    var car_home_auto: Bool?
 
     /// The controller's clock time of this reading (it sends local time without a zone).
     var date: Date? { time.flatMap(Fmt.parseLocal) }

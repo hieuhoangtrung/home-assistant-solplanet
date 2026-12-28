@@ -492,6 +492,41 @@ $("ctlSave").addEventListener("click", () => {
 });
 $("ctlReset").addEventListener("click", () => saveControls({}));
 
+// ---------------------------------------------------------------- Tesla at home (stays until changed)
+
+let carSetting = null; // { home: true | false | null }
+
+function renderCar() {
+  const home = carSetting ? carSetting.home : null;
+  $("carAuto").setAttribute("aria-pressed", String(home === null));
+  $("carIn").setAttribute("aria-pressed", String(home === true));
+  $("carOut").setAttribute("aria-pressed", String(home === false));
+  const now = status && status.car_home != null ? status.car_home : null;
+  $("carHomeTag").textContent = now === null ? "Unknown" : now ? "At home now" : "Away now";
+  $("carHomeTag").className = "tag end " + (now ? "green" : "slate");
+  const applied = status && status.car_home_auto === (home === null) && (home === null || status.car_home === home);
+  $("carHomeNote").textContent = (home === null
+    ? "Follows the weekly pattern: home Thursday to Sunday, away 8am–5pm Monday to Wednesday."
+    : home ? "The Mac tells you how fast the car can charge while the home battery still gets full by 5pm. Set it back when the car leaves."
+    : "No Tesla advice, and a big load is not taken for the car.")
+    + (applied ? "" : " The Mac picks this up within a minute or two.");
+}
+
+async function setCar(home) {
+  for (const id of ["carAuto", "carIn", "carOut"]) $(id).disabled = true;
+  try {
+    carSetting = await api("car", { method: "PUT", body: JSON.stringify({ home }) });
+    renderCar();
+  } catch (err) {
+    $("carHomeNote").textContent = err instanceof Unauthorized ? "Connect this device first." : "Could not save: " + err.message;
+  } finally {
+    for (const id of ["carAuto", "carIn", "carOut"]) $(id).disabled = false;
+  }
+}
+$("carAuto").addEventListener("click", () => setCar(null));
+$("carIn").addEventListener("click", () => setCar(true));
+$("carOut").addEventListener("click", () => setCar(false));
+
 // ---------------------------------------------------------------- notifications
 
 const pushSupported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
@@ -550,14 +585,16 @@ $("pushOff").addEventListener("click", async () => {
 
 async function refresh() {
   try {
-    const [s, d, c] = await Promise.all([api("status"), api("days?n=14"), api("controls")]);
+    const [s, d, c, car] = await Promise.all([api("status"), api("days?n=14"), api("controls"), api("car")]);
     $("pairCard").hidden = true;
     controls = c;
+    carSetting = car;
     days = d;
     const t = todays();
     if (s.target != null && !(t && t.target)) autoTarget = s.target;
     renderStatus(s);
     if (!ctlDirty) fillControls(); else renderCtl();
+    renderCar();
     if (view === "history") {
       if (dayOffset === 0) await loadDay(); else renderCharts();
     }

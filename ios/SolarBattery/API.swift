@@ -81,6 +81,15 @@ struct API {
         try JSONDecoder().decode(PlanControls?.self, from: await request("controls"))
     }
 
+    func car() async throws -> CarSetting {
+        try JSONDecoder().decode(CarSetting.self, from: await request("car"))
+    }
+
+    func setCar(home: Bool?) async throws -> CarSetting {
+        let body = try JSONEncoder().encode(CarSetting(home: home))
+        return try JSONDecoder().decode(CarSetting.self, from: await request("car", method: "PUT", body: body))
+    }
+
     func setControls(_ c: PlanControls) async throws -> PlanControls? {
         let body = try JSONEncoder().encode(c)
         return try JSONDecoder().decode(PlanControls?.self, from: await request("controls", method: "PUT", body: body))

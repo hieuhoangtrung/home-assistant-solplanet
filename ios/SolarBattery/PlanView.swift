@@ -27,6 +27,7 @@ struct PlanView: View {
                     buyCard
                     holdCard
                     actions
+                    CarHomeCard().padding(.top, 8)
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 24)
@@ -208,5 +209,58 @@ struct PlanView: View {
         }
         if mins < 21 * 60 { opts.append(("Until 9pm", "21:00")) }
         return opts
+    }
+}
+
+/// The Tesla setting is separate from today's plan: it saves straight away and stays until changed.
+struct CarHomeCard: View {
+    @Environment(AppModel.self) private var model
+    @State private var saving = false
+    @State private var error: String?
+
+    private enum Choice: Hashable { case auto, home, away }
+
+    var body: some View {
+        let home = model.carSetting?.home
+        let choice: Choice = home == nil ? .auto : home! ? .home : .away
+        let now = model.status?.car_home
+        let applied = model.status?.car_home_auto == (home == nil) && (home == nil || now == home)
+        Card {
+            HStack(spacing: 10) {
+                Image(systemName: "car.fill").foregroundStyle(Color.batt)
+                SectionTitle(text: "Tesla")
+                Spacer()
+                if let now { Tag(text: now ? "At home now" : "Away now", color: now ? .batt : .muted) }
+            }
+            Picker("Tesla", selection: Binding(get: { choice }, set: { set($0) })) {
+                Text("Automatic").tag(Choice.auto)
+                Text("At home").tag(Choice.home)
+                Text("Away").tag(Choice.away)
+            }
+            .pickerStyle(.segmented)
+            .disabled(saving)
+            .padding(.top, 14)
+            Text(note(home) + (applied ? "" : " The Mac picks this up within a minute or two."))
+                .font(.footnote).foregroundStyle(Color.text2).padding(.top, 10)
+            if let error { Text(error).font(.footnote).foregroundStyle(Color.bad).padding(.top, 6) }
+        }
+    }
+
+    private func note(_ home: Bool?) -> String {
+        switch home {
+        case nil: "Follows the weekly pattern: home Thursday to Sunday, away 8am–5pm Monday to Wednesday."
+        case true?: "The Mac tells you how fast the car can charge while the home battery still gets full by 5pm. Set it back when the car leaves."
+        case false?: "No Tesla advice, and a big load is not taken for the car."
+        }
+    }
+
+    private func set(_ c: Choice) {
+        saving = true
+        error = nil
+        Task {
+            defer { saving = false }
+            do { try await model.setCar(home: c == .auto ? nil : c == .home) }
+            catch { self.error = "Could not save: \(error.localizedDescription)" }
+        }
     }
 }
